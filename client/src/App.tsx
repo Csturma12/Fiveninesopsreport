@@ -183,7 +183,7 @@ export const App: React.FC = () => {
     if (res.status === 401) {
       const errJson = (await res.json().catch(() => ({}))) as { loginUrl?: string };
       const returnPath = `${window.location.pathname}${window.location.search}`;
-      setAuthGateUrl(errJson.loginUrl || `/auth/google?returnTo=${encodeURIComponent(returnPath)}`);
+      setAuthGateUrl(errJson.loginUrl || `/auth/login?returnTo=${encodeURIComponent(returnPath)}`);
       return;
     }
     if (res.status === 503) {
@@ -911,14 +911,14 @@ export const App: React.FC = () => {
           {authGateUrl ? (
             <>
               <p className="text-xs leading-relaxed" style={{ color: "var(--pf-text-muted)" }}>
-                Sign in with your verified <code>@primarycompanies.com</code> or <code>@shipfivenines.com</code> Google Workspace account to access live shipments and TAI write-back.
+                Sign in with your approved staff account to access the dashboard.
               </p>
               <a
                 href={authGateUrl}
                 className="block w-full py-2.5 px-4 rounded-lg text-xs font-bold"
                 style={{ background: "var(--pf-action)", color: "#ffffff" }}
               >
-                Sign in with Google Workspace
+                Sign in to Five Nines
               </a>
             </>
           ) : (

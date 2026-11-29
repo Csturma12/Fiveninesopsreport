@@ -843,7 +843,7 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     res.json({
       ok: true,
       user,
-      oauthEnabled: Boolean(env.GOOGLE_CLIENT_ID?.trim()),
+      oauthEnabled: Boolean((env.AUTH_PROVIDER === "workos" ? env.WORKOS_CLIENT_ID : env.GOOGLE_CLIENT_ID)?.trim()),
       gatewayConfigured: isPfdGatewayConfigured(env),
       csrfToken: generateCsrfToken(user?.email, env),
     });

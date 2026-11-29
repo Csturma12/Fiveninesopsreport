@@ -1,0 +1,35 @@
+app = "fivenines-gbots"
+primary_region = "dfw"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  AUTH_PROVIDER = "workos"
+  WORKOS_CLIENT_ID = "client_01M88HTPZZH11J7V6VWZ1FTN4A"
+  APP_BASE_URL = "https://fivenines-gbots.fly.dev"
+  GMAIL_FREIGHT_TOOLKIT_OAUTH_CLIENT_IDS = "1093823548746-u96k7b3qro0a2vs6g5m1b9hfbn3441be.apps.googleusercontent.com,413556084944-jp47ckqu854t3cpccu318eqmn8c5ck50.apps.googleusercontent.com"
+  ALLOW_LIVE_TAI_WRITES = "false"
+  TAI_WRITEBACK_ENABLED = "false"
+  BILLING_TAI_WRITE_ENABLED = "false"
+  TAI_ADDRESS_BOOK_SAVE_ENABLED = "false"
+  TAI_WRITEBACK_POLLER_ENABLED = "false"
+  TAI_WRITEBACK_POLLER_SCOPE = "own"
+
+[http_service]
+  internal_port = 5000
+  force_https = true
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory_mb = 512

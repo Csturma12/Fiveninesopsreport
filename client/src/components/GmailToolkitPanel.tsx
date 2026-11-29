@@ -379,7 +379,7 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
           style={{ background: "#3a1a1a", color: "#fca5a5", borderBottom: "1px solid #6b2a2a" }}
         >
           <span className="truncate">⚠ {accountDriftWarning}</span>
-          <a href="/auth/google" className="underline font-bold shrink-0">
+          <a href="/auth/login" className="underline font-bold shrink-0">
             Reconnect
           </a>
         </div>
