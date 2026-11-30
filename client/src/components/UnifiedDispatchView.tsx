@@ -620,16 +620,18 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       const out = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         message?: string;
-        taiWriteback?: unknown;
       };
-      if (!res.ok || out.ok === false) {
+      if (!res.ok || out.ok !== true) {
         notify(out.message || `Failed updating Load #${editingLoad.id}`, "error");
+        await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
         return;
       }
-      notify(out.message || `Saved Load #${editingLoad.id}${editDraft.pushToTai ? " & pushed live to TAI" : ""}`, "ok");
+      notify(out.message || `Saved Load #${editingLoad.id}`, "ok");
       setEditingLoad(null);
       setEditDraft(null);
       await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
+    } catch {
+      notify(`Could not confirm the update for Load #${editingLoad.id}. Refresh and check TAI before trying again.`, "error");
     } finally {
       setEditSaving(false);
     }

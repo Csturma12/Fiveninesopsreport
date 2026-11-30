@@ -1601,8 +1601,6 @@ export async function pushShipmentCheckCall(
   const noteText = String(params.operationalNote ?? params.note ?? "").trim();
   const driverSummary = [params.driverName, params.driverPhone].map((v) => String(v || "").trim()).filter(Boolean).join(" · ");
 
-  s.rawStatus = taiStatus;
-  s.stage = nextStage;
   if (locText) s.location = locText;
   if (noteText) s.operationalNote = noteText;
 
@@ -1632,8 +1630,18 @@ export async function pushShipmentCheckCall(
   const sb = options.supabaseClient !== undefined ? options.supabaseClient : store.getSupabase();
   const auditSb = sb as unknown as SupabaseInsertLike | null;
 
+  const needsTai = isNumericTaiShipmentId(s.id);
   let taiSynced = false;
-  if (liveAllowed && writebackEnabled && isNumericTaiShipmentId(s.id) && !isTaiAuthHalted(cred)) {
+  let trackingError = !cred
+    ? "TAI API key is missing"
+    : !liveAllowed
+      ? "live TAI writes are disabled (ALLOW_LIVE_TAI_WRITES)"
+      : !writebackEnabled
+        ? "tracking writeback is disabled (TAI_WRITEBACK_ENABLED)"
+        : "TAI rejected the API key or its access";
+  let trackingAttempted = false;
+  if (needsTai && liveAllowed && writebackEnabled && !isTaiAuthHalted(cred)) {
+    trackingAttempted = true;
     const trackingPayload = {
       shipmentId: Number(s.id),
       transitType: "Linehaul",
@@ -1660,6 +1668,7 @@ export async function pushShipmentCheckCall(
         haltTaiOnAuthFailure(cred, `TAI HTTP ${resp.status} on PUT /Tracking`);
       }
       taiSynced = resp.ok;
+      trackingError = `TAI Tracking HTTP ${resp.status}`;
       void recordTaiPush({
         shipmentId: s.id,
         kind: "tracking",
@@ -1679,6 +1688,7 @@ export async function pushShipmentCheckCall(
       });
     } catch (err) {
       const errMsg = `PUT /Tracking failed without response: ${err instanceof Error ? err.message : String(err)}`;
+      trackingError = "TAI did not confirm the update. Check the shipment in TAI before trying again";
       void recordTaiPush({
         shipmentId: s.id,
         kind: "tracking",
@@ -1699,16 +1709,24 @@ export async function pushShipmentCheckCall(
     }
   }
 
+  const trackingFailed = needsTai && !taiSynced;
+  if (!trackingFailed) {
+    s.rawStatus = taiStatus;
+    s.taiRawStatus = taiStatus;
+    s.stage = nextStage;
+  }
   s.writebackState = taiSynced
     ? `✓ Check call synced live to TAI Tracking (${taiStatus})`
-    : `Check call logged (${taiStatus}${locText ? ` · ${locText}` : ""})`;
+    : trackingFailed
+      ? `Check call logged. Shipment status not confirmed by TAI: ${trackingError}.`
+      : `Check call logged (${taiStatus}${locText ? ` · ${locText}` : ""})`;
 
   if (!store.isSafeSandbox && sb) {
     try {
       await sb
         .from("shipments")
         .update({
-          tai_raw_status: taiStatus,
+          ...(!trackingFailed ? { tai_raw_status: taiStatus } : {}),
           current_location: s.location,
           notes: s.operationalNote || null,
           updated_at: new Date().toISOString(),
@@ -1721,12 +1739,12 @@ export async function pushShipmentCheckCall(
 
   broadcastOpsEvent("shipment_updated", { shipmentId: s.id });
   return {
-    ok: true,
-    status: 200,
+    ok: !trackingFailed,
+    status: trackingFailed ? (trackingAttempted ? 502 : 503) : 200,
     shipment: s,
     taiStatus,
     taiSynced,
-    message: `Logged check call on #${s.id} (${taiStatus}${locText ? ` · ${locText}` : ""})`,
+    message: s.writebackState,
   };
 }
 
@@ -2997,6 +3015,17 @@ export async function updateShipmentFull(
     delivDateIso: s.delivDateIso || s.stops[s.stops.length - 1]?.readyDate || "",
   };
 
+  const pushToTai = patch.pushToTai !== false && isNumericTaiShipmentId(s.id);
+  const requestedSell = patch.sell ?? patch.sellRate;
+  const nextSell = requestedSell === undefined || requestedSell === "" ? prev.sell : Number(requestedSell);
+  if (!Number.isFinite(nextSell) || nextSell < 0) {
+    return { ok: false, status: 400, message: "Enter a valid customer sell rate." };
+  }
+  const sellChanged = nextSell !== prev.sell;
+  if (pushToTai && sellChanged && nextSell === 0) {
+    return { ok: false, status: 400, message: "Clear the customer sell rate in TAI." };
+  }
+
   const nextCustomer = patch.customer ?? patch.customerName;
   if (nextCustomer !== undefined && String(nextCustomer).trim()) {
     s.customer = String(nextCustomer).trim();
@@ -3017,11 +3046,6 @@ export async function updateShipmentFull(
   const nextBuy = patch.buy ?? patch.buyRate;
   if (nextBuy !== undefined && nextBuy !== "") {
     s.buy = Math.max(0, Number(nextBuy) || 0);
-  }
-  const nextSell = patch.sell ?? patch.sellRate;
-  if (nextSell !== undefined && nextSell !== "") {
-    s.sell = Math.max(0, Number(nextSell) || 0);
-    if (s.sell >= s.buy) delete s.mismatchNote;
   }
 
   const nextPo = patch.po ?? patch.customerPO;
@@ -3079,12 +3103,8 @@ export async function updateShipmentFull(
     }
   }
 
-  const nextStatus = patch.status ?? patch.rawStatus;
-  if (nextStatus !== undefined && String(nextStatus).trim()) {
-    s.rawStatus = String(nextStatus).trim();
-    s.taiRawStatus = normalizeTaiTrackingStatus(s.rawStatus);
-  }
-  s.stage = mapTaiStatusToStage(s.taiRawStatus || s.rawStatus, s.carrier);
+  const nextStatus = String(patch.status ?? patch.rawStatus ?? "").trim() || prev.rawStatus;
+  const statusChanged = normalizeTaiTrackingStatus(nextStatus) !== normalizeTaiTrackingStatus(prev.rawStatus);
 
   if (patch.rateconStatus !== undefined) {
     s.rateconStatus = deriveRateconStatus({ ratecon_status: patch.rateconStatus });
@@ -3105,49 +3125,12 @@ export async function updateShipmentFull(
   if (patch.driverPhone !== undefined) s.driverPhone = String(patch.driverPhone).trim();
   if (patch.trailerNumber !== undefined) s.trailerNumber = String(patch.trailerNumber).trim();
 
-  // Persist to Supabase `shipments` when configured
   const sb = options.supabaseClient !== undefined ? options.supabaseClient : store.getSupabase();
-  if (sb && !store.isSafeSandbox) {
-    const dbPatch: Record<string, unknown> = {
-      customer_name: s.customer,
-      status: s.rawStatus,
-      tai_raw_status: s.taiRawStatus || s.rawStatus,
-      carrier_name: s.carrier,
-      buy: s.buy,
-      sell: s.sell,
-      margin: s.sell - s.buy,
-      customer_po: s.po,
-      shipper_reference: s.bol,
-      carrier_pro_number: s.pro,
-      equipment_type: s.equip,
-      ratecon_status: s.rateconStatus,
-      updated_at: new Date().toISOString(),
-    };
-    if (s.shipDateIso !== undefined) dbPatch.ship_date = s.shipDateIso;
-    if (s.delivDateIso !== undefined) dbPatch.delivery_date = s.delivDateIso;
-    if (s.stops[0]?.city) dbPatch.from_city = s.stops[0].city.toUpperCase();
-    if (s.stops[0]?.state) dbPatch.from_state = s.stops[0].state.toUpperCase();
-    if (s.stops[s.stops.length - 1]?.city) dbPatch.to_city = s.stops[s.stops.length - 1].city.toUpperCase();
-    if (s.stops[s.stops.length - 1]?.state) dbPatch.to_state = s.stops[s.stops.length - 1].state.toUpperCase();
-    if (s.operationalNote !== undefined) dbPatch.notes = s.operationalNote;
-    if (s.currentLocation !== undefined) dbPatch.current_location = s.currentLocation;
-    if (s.driverPhone !== undefined) dbPatch.driver_phone = s.driverPhone;
-    if (s.trailerNumber !== undefined) dbPatch.trailer_number = s.trailerNumber;
-
-    try {
-      await sb.from("shipments").update(dbPatch).eq("shipment_id", s.id);
-    } catch {
-      // non-fatal
-    }
-  }
-
-  const pushToTai = patch.pushToTai !== false;
-  const sellChanged = s.sell !== prev.sell && s.sell > 0;
   const carrierOrBuyChanged =
     (s.carrier !== prev.carrier || s.buy !== prev.buy) && (Boolean(s.carrier) || s.buy > 0);
   const refsChanged = s.po !== prev.po || s.bol !== prev.bol || s.pro !== prev.pro;
   const trackingChanged =
-    s.rawStatus !== prev.rawStatus ||
+    statusChanged ||
     (s.shipDateIso || "") !== prev.shipDateIso ||
     (s.delivDateIso || "") !== prev.delivDateIso;
 
@@ -3175,7 +3158,13 @@ export async function updateShipmentFull(
     tracking?: { ok: boolean; status?: number | null; message: string };
   } = { attempted: false };
 
-  if (pushToTai && liveAllowed && isNumericTaiShipmentId(s.id) && !isTaiAuthHalted(cred)) {
+  const blocked = !cred
+    ? "TAI API key is missing"
+    : !liveAllowed
+      ? "Live TAI writes are disabled (ALLOW_LIVE_TAI_WRITES)"
+      : null;
+
+  if (pushToTai && !blocked && !isTaiAuthHalted(cred)) {
     const reqHeaders = {
       "x-api-key": cred,
       Accept: "application/json",
@@ -3188,7 +3177,7 @@ export async function updateShipmentFull(
       const sellPayload = {
         referenceNumbers: [{ referenceType: "Shipment Id", value: String(s.id) }],
         transitType: "Linehaul",
-        charges: [{ chargeType: "Linehaul", price: s.sell, calculationType: "Flat" }],
+        charges: [{ chargeType: "Linehaul", price: nextSell, calculationType: "Flat" }],
       };
       try {
         const resp = await doFetch(`${taiBase}${TAI_SHIPMENT_CHARGES_PATH}`, {
@@ -3205,7 +3194,7 @@ export async function updateShipmentFull(
           ok: resp.ok,
           status: resp.status,
           message: resp.ok
-            ? `Pushed $${s.sell.toLocaleString()} sell to TAI`
+            ? `TAI accepted the customer sell rate (${nextSell.toLocaleString()})`
             : `TAI ShipmentCharges HTTP ${resp.status}`,
         };
         void recordTaiPush({
@@ -3342,14 +3331,16 @@ export async function updateShipmentFull(
     // 4. Tracking / Planning Dates write-back ("Canceled" spelled with one l)
     if (trackingChanged && writebackEnabled && !isTaiAuthHalted(cred)) {
       taiWriteback.attempted = true;
-      const taiStatus = normalizeTaiTrackingStatus(s.rawStatus);
+      const taiStatus = normalizeTaiTrackingStatus(nextStatus);
       const trackingPayload = {
         shipmentId: Number(s.id),
         transitType: "Linehaul",
         trackingUpdate: {
-          shipmentStatus: taiStatus,
-          ...(s.shipDateIso ? { pickupReadyDateTime: `${s.shipDateIso}T08:00:00` } : {}),
-          ...(s.delivDateIso ? { deliveryEstimatedDateTime: `${s.delivDateIso}T15:00:00` } : {}),
+          ...(statusChanged ? { shipmentStatus: taiStatus } : {}),
+          ...(s.shipDateIso && s.shipDateIso !== prev.shipDateIso
+            ? { pickupReadyDateTime: `${s.shipDateIso}T08:00:00` } : {}),
+          ...(s.delivDateIso && s.delivDateIso !== prev.delivDateIso
+            ? { deliveryEstimatedDateTime: `${s.delivDateIso}T15:00:00` } : {}),
         },
       };
       try {
@@ -3366,7 +3357,9 @@ export async function updateShipmentFull(
         taiWriteback.tracking = {
           ok: resp.ok,
           status: resp.status,
-          message: resp.ok ? `Synced TAI status (${taiStatus})` : `TAI Tracking HTTP ${resp.status}`,
+          message: resp.ok
+            ? statusChanged ? `TAI accepted the shipment status (${taiStatus})` : "TAI accepted the planning dates"
+            : `TAI Tracking HTTP ${resp.status}`,
         };
         void recordTaiPush({
           shipmentId: s.id,
@@ -3395,6 +3388,70 @@ export async function updateShipmentFull(
     }
   }
 
+  if (pushToTai) {
+    const unavailable = blocked || (isTaiAuthHalted(cred) ? "TAI rejected the API key or its access" : null);
+    if (sellChanged && !taiWriteback.sellCharges) {
+      taiWriteback.sellCharges = {
+        ok: false,
+        message: `Sell rate was not sent to TAI. ${unavailable || "Billing writeback is disabled (BILLING_TAI_WRITE_ENABLED)"}.`,
+      };
+    }
+    if (trackingChanged && !taiWriteback.tracking) {
+      taiWriteback.tracking = {
+        ok: false,
+        message: `Tracking update was not sent to TAI. ${unavailable || "Tracking writeback is disabled (TAI_WRITEBACK_ENABLED)"}.`,
+      };
+    }
+  }
+
+  if (sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok)) {
+    s.sell = nextSell;
+    if (s.sell >= s.buy) delete s.mismatchNote;
+  }
+  if (statusChanged && (!pushToTai || taiWriteback.tracking?.ok)) {
+    s.rawStatus = nextStatus;
+    s.taiRawStatus = normalizeTaiTrackingStatus(nextStatus);
+  }
+  s.stage = mapTaiStatusToStage(s.taiRawStatus || s.rawStatus, s.carrier);
+
+  // Persist to Supabase `shipments` when configured
+  if (sb && !store.isSafeSandbox) {
+    const dbPatch: Record<string, unknown> = {
+      customer_name: s.customer,
+      ...(statusChanged && (!pushToTai || taiWriteback.tracking?.ok)
+        ? { status: s.rawStatus, tai_raw_status: s.taiRawStatus || s.rawStatus }
+        : {}),
+      carrier_name: s.carrier,
+      buy: s.buy,
+      ...(sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok) ? { sell: s.sell } : {}),
+      ...(carrierOrBuyChanged || (sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok))
+        ? { margin: s.sell - s.buy }
+        : {}),
+      customer_po: s.po,
+      shipper_reference: s.bol,
+      carrier_pro_number: s.pro,
+      equipment_type: s.equip,
+      ratecon_status: s.rateconStatus,
+      updated_at: new Date().toISOString(),
+    };
+    if (s.shipDateIso !== undefined) dbPatch.ship_date = s.shipDateIso;
+    if (s.delivDateIso !== undefined) dbPatch.delivery_date = s.delivDateIso;
+    if (s.stops[0]?.city) dbPatch.from_city = s.stops[0].city.toUpperCase();
+    if (s.stops[0]?.state) dbPatch.from_state = s.stops[0].state.toUpperCase();
+    if (s.stops[s.stops.length - 1]?.city) dbPatch.to_city = s.stops[s.stops.length - 1].city.toUpperCase();
+    if (s.stops[s.stops.length - 1]?.state) dbPatch.to_state = s.stops[s.stops.length - 1].state.toUpperCase();
+    if (s.operationalNote !== undefined) dbPatch.notes = s.operationalNote;
+    if (s.currentLocation !== undefined) dbPatch.current_location = s.currentLocation;
+    if (s.driverPhone !== undefined) dbPatch.driver_phone = s.driverPhone;
+    if (s.trailerNumber !== undefined) dbPatch.trailer_number = s.trailerNumber;
+
+    try {
+      await sb.from("shipments").update(dbPatch).eq("shipment_id", s.id);
+    } catch {
+      // non-fatal
+    }
+  }
+
   const wbNotes = [
     taiWriteback.sellCharges?.message,
     taiWriteback.carrierCharges?.message,
@@ -3404,10 +3461,11 @@ export async function updateShipmentFull(
   s.writebackState =
     wbNotes.length > 0 ? wbNotes.join(" · ") : `Updated #${s.id} (${s.rawStatus} · ${s.carrier || "Uncovered"})`;
 
+  const failed = [taiWriteback.sellCharges, taiWriteback.tracking].some((result) => result?.ok === false);
   broadcastOpsEvent("shipment_updated", { shipmentId: s.id });
   return {
-    ok: true,
-    status: 200,
+    ok: !failed,
+    status: failed ? (taiWriteback.attempted ? 502 : 503) : 200,
     shipment: s,
     taiWriteback,
     message: s.writebackState,
