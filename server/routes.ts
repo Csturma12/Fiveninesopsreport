@@ -973,6 +973,7 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       pageSize: Number(req.query.pageSize) || 100,
       status: typeof req.query.status === "string" ? req.query.status : undefined,
       view: typeof req.query.view === "string" ? req.query.view : undefined,
+      pickupDate: typeof req.query.pickupDate === "string" ? req.query.pickupDate : undefined,
       search:
         typeof req.query.search === "string"
           ? req.query.search

@@ -4,6 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { EventEmitter, once } from "node:events";
+import type { AddressInfo } from "node:net";
+import express from "express";
+import { registerApiRoutes } from "../server/routes";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..");
@@ -147,7 +151,7 @@ test("manifest.json is valid MV3, keyless, and uses minimal scoped permissions",
   assert.ok(Array.isArray(hostPermissions));
   assert.deepEqual(
     [...hostPermissions].sort(),
-    ["https://fivenines-ops.fly.dev/*", "https://mail.google.com/*"],
+    ["https://fivenines-gbots.fly.dev/*", "https://mail.google.com/*"],
   );
 
   for (const hp of hostPermissions) {
@@ -229,24 +233,24 @@ test("every file in gmail-extension/ and client/ contains zero keys, secret env 
 
   const bgSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
   assert.ok(!/\bXMLHttpRequest\b/.test(bgSource), "background.js must not use XMLHttpRequest");
-  assert.match(bgSource, /https:\/\/fivenines-ops\.fly\.dev\/api\/inbox\/ingest/);
+  assert.match(bgSource, /https:\/\/fivenines-gbots\.fly\.dev\/api\/inbox\/ingest/);
   const bgUrls = bgSource.match(/https?:\/\/[^\s"'`)]+/g) || [];
   for (const url of bgUrls) {
     assert.ok(
-      url.startsWith("https://fivenines-ops.fly.dev/") || url.startsWith("https://mail.google.com"),
+      url.startsWith("https://fivenines-gbots.fly.dev/") || url.startsWith("https://mail.google.com"),
       `background.js contains disallowed external URL: ${url}`,
     );
   }
 });
 
-test("sidepanel.html embeds https://fivenines-ops.fly.dev/?panel=1 with reload and full dashboard controls", () => {
+test("sidepanel.html embeds https://fivenines-gbots.fly.dev/?panel=1 with reload and full dashboard controls", () => {
   const html = fs.readFileSync(path.join(EXT_DIR, "sidepanel.html"), "utf8");
 
   assert.match(html, /id="toolkit-frame"/);
-  assert.match(html, /src="https:\/\/fivenines-ops\.fly\.dev\/\?panel=1"/);
+  assert.match(html, /src="https:\/\/fivenines-gbots\.fly\.dev\/\?panel=1"/);
   assert.match(html, /id="btn-reload-frame"/);
   assert.match(html, /id="link-open-dashboard"/);
-  assert.match(html, /href="https:\/\/fivenines-ops\.fly\.dev\/"/);
+  assert.match(html, /href="https:\/\/fivenines-gbots\.fly\.dev\/"/);
   assert.match(html, /target="_blank"/);
   assert.match(html, /<script src="sidepanel\.js"><\/script>/);
 
@@ -263,6 +267,7 @@ function createSidepanelHarness(options: SidepanelHarnessOptions = {}) {
   const source = fs.readFileSync(path.join(EXT_DIR, "sidepanel.js"), "utf8");
 
   const postedToIframe: Array<{ payload: Record<string, unknown>; targetOrigin: string }> = [];
+  const frameEvents = new EventEmitter();
   const storageData = new Map<string, unknown>();
   let storageReadCalls = 0;
   let storageWriteCalls = 0;
@@ -273,11 +278,12 @@ function createSidepanelHarness(options: SidepanelHarnessOptions = {}) {
         payload: JSON.parse(JSON.stringify(payload)) as Record<string, unknown>,
         targetOrigin,
       });
+      frameEvents.emit("posted");
     },
   };
 
   const frameListeners = new Map<string, Array<() => void>>();
-  let frameAttrSrc = "https://fivenines-ops.fly.dev/?panel=1";
+  let frameAttrSrc = "https://fivenines-gbots.fly.dev/?panel=1";
   const frameEl = {
     src: frameAttrSrc,
     contentWindow: frameWindow,
@@ -396,14 +402,18 @@ function createSidepanelHarness(options: SidepanelHarnessOptions = {}) {
 
   async function dispatchPanelPostMessage(
     data: Record<string, unknown>,
-    origin = "https://fivenines-ops.fly.dev",
+    origin = "https://fivenines-gbots.fly.dev",
     sourceWin: unknown = frameWindow,
   ) {
     const before = postedToIframe.length;
+    const reply = origin === "https://fivenines-gbots.fly.dev" && sourceWin === frameWindow
+      ? once(frameEvents, "posted", { signal: AbortSignal.timeout(3000) })
+      : null;
     for (const listener of windowMessageListeners) {
       listener({ origin, source: sourceWin, data });
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    if (reply) await reply;
+    else await new Promise<void>((resolve) => setImmediate(resolve));
     return postedToIframe.slice(before);
   }
 
@@ -428,26 +438,31 @@ function createSidepanelHarness(options: SidepanelHarnessOptions = {}) {
 
 test("sidepanel.js preserves ?panel=1 and ?view=... deep-linking, reload button, and strict origin checks", async () => {
   const defaultHarness = createSidepanelHarness();
-  assert.equal(defaultHarness.frameEl.src, "https://fivenines-ops.fly.dev/?panel=1");
-  assert.equal(defaultHarness.dashboardHref(), "https://fivenines-ops.fly.dev/");
+  assert.equal(defaultHarness.frameEl.src, "https://fivenines-gbots.fly.dev/?panel=1");
+  assert.equal(defaultHarness.dashboardHref(), "https://fivenines-gbots.fly.dev/");
   assert.deepEqual([...defaultHarness.allowedKeys].sort(), [...EXPECTED_STORAGE_ALLOWLIST].sort());
 
   const deepLinkHarness = createSidepanelHarness({ search: "?view=quote-builder" });
-  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-ops.fly.dev/?panel=1&view=quote-builder");
+  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-gbots.fly.dev/?panel=1&view=quote-builder");
 
   deepLinkHarness.emitRuntimeMessage({ type: "PF_NAVIGATE_VIEW", view: "dispatch" });
-  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-ops.fly.dev/?panel=1&view=dispatch");
+  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-gbots.fly.dev/?panel=1&view=dispatch");
   deepLinkHarness.reloadBtnEl.click();
-  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-ops.fly.dev/?panel=1&view=dispatch");
+  assert.equal(deepLinkHarness.frameEl.src, "https://fivenines-gbots.fly.dev/?panel=1&view=dispatch");
 
   const unsafeViewHarness = createSidepanelHarness({ search: "?view=javascript:alert(1)" });
-  assert.equal(unsafeViewHarness.frameEl.src, "https://fivenines-ops.fly.dev/?panel=1");
+  assert.equal(unsafeViewHarness.frameEl.src, "https://fivenines-gbots.fly.dev/?panel=1");
 
   const untrustedReplies = await defaultHarness.dispatchPanelPostMessage(
     { type: "PF_EXT_BRIDGE", action: "captureThread", requestId: "evil-1" },
     "https://attacker.example.com",
   );
   assert.equal(untrustedReplies.length, 0);
+  const oldHostReplies = await defaultHarness.dispatchPanelPostMessage(
+    { type: "PF_EXT_BRIDGE", action: "captureInbox", requestId: "old-host" },
+    "https://fivenines-ops.fly.dev",
+  );
+  assert.equal(oldHostReplies.length, 0);
 });
 
 test("sidepanel.js enforces exact 3-key chrome.storage.local allowlist on storageGet and storageSet", async () => {
@@ -462,7 +477,7 @@ test("sidepanel.js enforces exact 3-key chrome.storage.local allowlist on storag
       payload: { key: allowedKey, value: sampleVal },
     });
     assert.ok(setRes);
-    assert.equal(setRes.targetOrigin, "https://fivenines-ops.fly.dev");
+    assert.equal(setRes.targetOrigin, "https://fivenines-gbots.fly.dev");
     assert.equal(setRes.payload.type, "PF_EXT_BRIDGE_RES");
     assert.equal(setRes.payload.action, "storageSet");
     assert.equal(setRes.payload.requestId, `set-${allowedKey}`);
@@ -923,7 +938,14 @@ test("capture.js and background.js extract Gmail thread + attachments and click 
   assert.deepEqual(dispatchedEditorEvents, ["input", "change"]);
 });
 
-test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges to /api/inbox/ingest", async () => {
+test("Gbots inbox reads back auto-captured Gmail rows and deduplicates the panel recapture", async (t) => {
+  const app = express();
+  app.use(express.json());
+  registerApiRoutes(app);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const localOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const captureSource = fs.readFileSync(path.join(EXT_DIR, "capture.js"), "utf8");
   const backgroundSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
 
@@ -1010,18 +1032,15 @@ test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges t
     URL,
     JSON,
     encodeURIComponent,
-    fetch: async (url: string, init?: { method?: string; credentials?: string; body?: string }) => {
+    fetch: async (url: string, init?: RequestInit) => {
+      assert.equal(url, "https://fivenines-gbots.fly.dev/api/inbox/ingest");
       const parsedBody = JSON.parse(String(init?.body || "{}")) as { items?: Array<Record<string, unknown>> };
       ingestPosts.push({
         url,
         credentials: init?.credentials,
         items: parsedBody.items || [],
       });
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true, ingested: (parsedBody.items || []).length }),
-      };
+      return fetch(localOrigin + new URL(url).pathname, init);
     },
     chrome: {
       sidePanel: {
@@ -1064,6 +1083,7 @@ test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges t
   assert.ok(backgroundListener);
 
   const scheduledAutoCallbacks: Array<() => void> = [];
+  let autoSync: Promise<unknown> | undefined;
   const captureContext = vm.createContext({
     URL,
     Date,
@@ -1105,9 +1125,10 @@ test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges t
           },
         },
         sendMessage(msg: Record<string, unknown>) {
-          return new Promise((resolve) => {
+          autoSync = new Promise((resolve) => {
             backgroundListener!(msg, {}, (res) => resolve(res));
           });
+          return autoSync;
         },
       },
     },
@@ -1119,10 +1140,20 @@ test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges t
   // Trigger initial auto-sync scheduled by capture.js on load
   assert.equal(scheduledAutoCallbacks.length, 1);
   scheduledAutoCallbacks[0]();
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.ok(autoSync);
+  const autoResult = await autoSync as { ok: boolean; ingested: number };
+  assert.equal(autoResult.ok, true);
+  assert.equal(autoResult.ingested, 2);
+  const inbox = async () => {
+    const res = await fetch(localOrigin + "/api/inbox");
+    assert.equal(res.status, 200);
+    return (await res.json()).items as Array<{ threadId?: string; subject: string }>;
+  };
+  const firstRead = await inbox();
+  assert.ok(firstRead.some((item) => item.threadId === "1933f9a001122334" && item.subject === "Tender PO 99104 - Houston TX to Dallas TX"));
 
   assert.equal(ingestPosts.length, 1, "capture.js initial load should auto-sync inbox to /api/inbox/ingest");
-  assert.equal(ingestPosts[0].url, "https://fivenines-ops.fly.dev/api/inbox/ingest");
+  assert.equal(ingestPosts[0].url, "https://fivenines-gbots.fly.dev/api/inbox/ingest");
   assert.equal(ingestPosts[0].credentials, "include");
   assert.equal(ingestPosts[0].items.length, 2);
 
@@ -1166,6 +1197,10 @@ test("captureInbox extracts tr.zA Gmail thread rows and auto-ingests + bridges t
     "https://mail.google.com/mail/u/0/#search/POD%20Attached%20Load%20132784381",
   );
   assert.equal(ingestPosts.length, 2, "captureInbox should also POST latest items to /api/inbox/ingest");
+  const secondRead = await inbox();
+  for (const item of items) {
+    assert.equal(secondRead.filter((row) => row.threadId === item.threadId && row.subject === item.subject).length, 1);
+  }
 });
 
 test("openGmailThread navigates existing or new Gmail tab and enforces strict https://mail.google.com/ origin", async () => {
@@ -1277,7 +1312,7 @@ test("openGmailThread navigates existing or new Gmail tab and enforces strict ht
     "https://evil.example.com/mail/u/0/#inbox/1933f9a001122334",
     "http://mail.google.com/mail/u/0/#inbox/1933f9a001122334",
     "javascript:alert(1)",
-    "https://fivenines-ops.fly.dev/?panel=1",
+    "https://fivenines-gbots.fly.dev/?panel=1",
   ]) {
     const [rejectedBridge] = await sidepanelHarness.dispatchPanelPostMessage({
       type: "PF_EXT_BRIDGE",

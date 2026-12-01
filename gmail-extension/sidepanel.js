@@ -1,6 +1,6 @@
-const PANEL_ORIGIN = "https://fivenines-ops.fly.dev";
-const DEFAULT_PANEL_URL = "https://fivenines-ops.fly.dev/?panel=1";
-const DASHBOARD_URL = "https://fivenines-ops.fly.dev/";
+const PANEL_ORIGIN = "https://fivenines-gbots.fly.dev";
+const DEFAULT_PANEL_URL = PANEL_ORIGIN + "/?panel=1";
+const DASHBOARD_URL = PANEL_ORIGIN + "/";
 const GMAIL_ORIGIN = "https://mail.google.com";
 
 const ALLOWED_STORAGE_KEYS = new Set(["pf_panel_zoom", "pf_ap_FilterQuery", "pf_ap_TaskConfig"]);

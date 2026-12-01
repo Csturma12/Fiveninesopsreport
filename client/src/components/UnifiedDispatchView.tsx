@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isHiddenCustomer, type CarrierOption, type OpsShipment } from "@shared/tai-webhook-schema";
 import {
   ArrowUpDown,
@@ -26,7 +26,7 @@ export interface UnifiedDispatchViewProps {
   carriers: CarrierOption[];
   searchQuery: string;
   expandedLoadId: string | null;
-  onToggleExpand: (id: string) => void;
+  onLoadFocused: () => void;
   onAssignCarrier: (shipmentId: string, carrierName: string, buyRate: number) => Promise<void>;
   /** Opens a file picker; the chosen PDF/JPEG is streamed through the server to TAI and verified by read-back. */
   onUploadPod: (shipmentId: string) => void;
@@ -98,7 +98,7 @@ function matchesClientTab(s: LiveOpsShipment, tab: FilterTabId, viewMode: "all" 
   const covered = isRowCovered(s);
 
   if (viewMode === "active" && (cancelled || status === "Delivered")) {
-    if (tab === "All") return false;
+    return false;
   }
 
   switch (tab) {
@@ -292,6 +292,8 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   shipments,
   carriers,
   searchQuery,
+  expandedLoadId,
+  onLoadFocused,
   onUploadPod,
   onDeleteLoad,
   onRefreshBootstrap,
@@ -303,6 +305,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   const [sortBy, setSortBy] = useState<SortColumn>("shipDate");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState<number>(1);
+  const [pickupDate, setPickupDate] = useState("");
+  const [pageNotice, setPageNotice] = useState("");
+  const latestPageRequest = useRef(0);
   const pageSize = 100;
 
   const [serverRows, setServerRows] = useState<LiveOpsShipment[] | null>(null);
@@ -311,7 +316,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   const [loadingPage, setLoadingPage] = useState<boolean>(false);
   const [taiBaseUrl, setTaiBaseUrl] = useState<string>("");
 
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [detailId, setDetailId] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<{ msg: string; kind: "ok" | "error" } | null>(null);
 
   // Modals: Match Carrier, Send RateCon, Full Edit Shipment, Delete Confirm
@@ -332,6 +337,16 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   const [confirmDeleteLoad, setConfirmDeleteLoad] = useState<LiveOpsShipment | null>(null);
 
   const effectiveSearch = (localSearch || searchQuery).trim();
+
+  useEffect(() => {
+    if (!expandedLoadId) return;
+    setViewMode("all");
+    setActiveTab("All");
+    setLocalSearch(expandedLoadId);
+    setPickupDate("");
+    setPage(1);
+    onLoadFocused();
+  }, [expandedLoadId, onLoadFocused]);
 
   const notify = (msg: string, kind: "ok" | "error" = "ok") => {
     setStatusFeedback({ msg, kind });
@@ -386,6 +401,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   }, []);
 
   const fetchServerLoads = useCallback(async () => {
+    const request = ++latestPageRequest.current;
     setLoadingPage(true);
     try {
       const statusParam =
@@ -406,13 +422,12 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       });
       if (statusParam) params.set("status", statusParam);
       if (effectiveSearch) params.set("search", effectiveSearch);
+      if (pickupDate) params.set("pickupDate", pickupDate);
 
       const res = await fetch(`/api/loads?${params.toString()}`, { credentials: "include" });
-      if (!res.ok) {
-        setServerRows(null);
-        return;
-      }
+      if (!res.ok) throw new Error("Load request failed");
       const data = (await res.json()) as {
+        source?: string;
         ok?: boolean;
         items?: LiveOpsShipment[];
         shipments?: LiveOpsShipment[];
@@ -421,42 +436,44 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
         counts?: Record<string, number>;
       };
       const items = data.items || data.shipments;
-      if (data.ok !== false && Array.isArray(items)) {
-        const nonHidden = items.filter((r) => !isHiddenCustomer(r.customer));
-        // Defensive guard: never allow covered or cancelled loads under "Needs Truck"
-        const guarded =
-          activeTab === "Needs Truck"
-            ? nonHidden.filter((r) => !isRowCancelled(r) && !isRowCovered(r))
-            : activeTab === "Committed (Covered)"
-            ? nonHidden.filter((r) => !isRowCancelled(r) && isRowCovered(r))
-            : nonHidden;
-        setServerRows(guarded);
-        setServerTotal(typeof data.total === "number" ? data.total : guarded.length);
-        const countsObj = data.statusCounts || data.counts;
-        if (countsObj && typeof countsObj === "object") {
-          setServerStatusCounts(countsObj);
-        }
-      }
+      if (request !== latestPageRequest.current) return;
+      if (data.ok === false || !Array.isArray(items)) throw new Error("Missing shipment page");
+      setPageNotice(data.source === "snapshot" ? "Showing the server snapshot. Live directory unavailable." : "");
+      const visible = items.filter((r) => !isHiddenCustomer(r.customer));
+      const guarded = activeTab === "Needs Truck"
+        ? visible.filter((r) => !isRowCancelled(r) && !isRowCovered(r))
+        : activeTab === "Committed (Covered)"
+        ? visible.filter((r) => !isRowCancelled(r) && isRowCovered(r))
+        : visible;
+      setServerRows(guarded);
+      setServerTotal(typeof data.total === "number" ? data.total : guarded.length);
+      setServerStatusCounts(data.statusCounts || data.counts || {});
     } catch {
+      if (request !== latestPageRequest.current) return;
       setServerRows(null);
+      setServerTotal(null);
+      setServerStatusCounts({});
+      setPageNotice("Could not refresh loads. Showing the dashboard snapshot. Use Refresh to retry.");
     } finally {
-      setLoadingPage(false);
+      if (request === latestPageRequest.current) setLoadingPage(false);
     }
-  }, [page, pageSize, viewMode, activeTab, effectiveSearch, sortBy, sortDir]);
+  }, [page, pageSize, viewMode, activeTab, effectiveSearch, pickupDate, sortBy, sortDir]);
 
   useEffect(() => {
     void fetchServerLoads();
+    return () => { latestPageRequest.current++; };
   }, [fetchServerLoads, shipments]);
 
   // Reset to page 1 when filters/search change
   useEffect(() => {
     setPage(1);
-  }, [viewMode, activeTab, effectiveSearch, sortBy, sortDir]);
+  }, [viewMode, activeTab, effectiveSearch, pickupDate, sortBy, sortDir]);
 
   // Fallback client-side filtering & sorting while server page loads or in offline mode
   const fallbackRows = useMemo(() => {
     const base = (shipments as LiveOpsShipment[]).filter((s) => {
       if (isHiddenCustomer(s.customer)) return false;
+      if (pickupDate && (s.shipDateIso || s.stops?.[0]?.readyDate) !== pickupDate) return false;
       if (!matchesClientTab(s, activeTab, viewMode)) return false;
       if (!effectiveSearch) return true;
       const q = effectiveSearch.toLowerCase();
@@ -476,16 +493,14 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       const db = b.shipDateIso || b.stops?.[0]?.readyDate || b.shipDate || "";
       return da.localeCompare(db) * dir;
     });
-  }, [shipments, activeTab, viewMode, effectiveSearch, sortBy, sortDir]);
+  }, [shipments, activeTab, viewMode, effectiveSearch, pickupDate, sortBy, sortDir]);
 
   const rowsToRender = serverRows !== null ? serverRows : fallbackRows.slice((page - 1) * pageSize, page * pageSize);
-  const totalCount =
-    serverTotal !== null
-      ? serverTotal
-      : activeTab === "All" && !effectiveSearch && counts?.totalShipments
-      ? counts.totalShipments
-      : fallbackRows.length;
+  const totalCount = serverTotal ?? fallbackRows.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  useEffect(() => {
+    if (!loadingPage && page > totalPages) setPage(totalPages);
+  }, [loadingPage, page, totalPages]);
 
   const tabCount = (tab: FilterTabId): number => {
     const sc = serverStatusCounts;
@@ -592,7 +607,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       originState: orig.state,
       destCity: dest.city,
       destState: dest.state,
-      equip: s.equip || "53 ft Van | Dry",
+      equip: s.equip || "",
       carrier: s.carrier || "",
       sell: Number(s.sell) || 0,
       buy: Number(s.buy) || 0,
@@ -602,7 +617,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       currentLocation: s.currentLocation || s.location || "",
       driverPhone: s.driverPhone || "",
       operationalNote: s.operationalNote || "",
-      pushToTai: true,
+      pushToTai: false,
     });
   };
 
@@ -748,7 +763,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--pf-action)" }}>
-            Live TAI &amp; Supabase Directory · Direct Write-Back Enabled
+            {pageNotice || "Shipment directory"}
           </div>
           <h1 className="text-xl font-semibold tracking-tight mt-0.5">Unified Dispatch &amp; All Loads</h1>
         </div>
@@ -808,6 +823,10 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
             )}
           </div>
 
+          <label className="inline-flex items-center gap-2 text-xs">
+            Pickup date
+            <input type="date" className="pf-input !w-auto" value={pickupDate} onChange={(e) => setPickupDate(e.target.value)} />
+          </label>
           <select
             value={`${sortBy}:${sortDir}`}
             onChange={(e) => {
@@ -947,21 +966,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                   color: "var(--pf-text-muted)",
                 }}
               >
-                <th className="py-3 pl-3.5 pr-2 w-8">
-                  <input
-                    type="checkbox"
-                    checked={rowsToRender.length > 0 && rowsToRender.every((r) => selectedIds.has(r.id))}
-                    onChange={(e) => {
-                      if (e.target.checked) {
-                        setSelectedIds(new Set(rowsToRender.map((r) => r.id)));
-                      } else {
-                        setSelectedIds(new Set());
-                      }
-                    }}
-                    className="rounded"
-                    aria-label="Select all visible loads"
-                  />
-                </th>
+                <th className="py-3 pl-3.5 pr-2 w-8">Details</th>
                 <th className="py-3 px-2.5">
                   <button
                     type="button"
@@ -993,6 +998,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                   </button>
                 </th>
                 <th className="py-3 px-2.5">Lane</th>
+                <th className="py-3 px-2">Delivery</th>
+                <th className="py-3 px-2">Equipment / weight</th>
+                <th className="py-3 px-2">References</th>
                 <th className="py-3 px-2 text-right">
                   <button
                     type="button"
@@ -1026,7 +1034,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
             <tbody>
               {rowsToRender.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="py-10 text-center text-xs" style={{ color: "var(--pf-text-muted)" }}>
+                  <td colSpan={15} className="py-10 text-center text-xs" style={{ color: "var(--pf-text-muted)" }}>
                     {loadingPage ? "Loading live shipments…" : "No shipments match the active filter."}
                   </td>
                 </tr>
@@ -1038,29 +1046,21 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                   const sell = Math.round(Number(s.sell) || 0);
                   const buy = Math.round(Number(s.buy) || 0);
                   const margin = sell - buy;
+                  const weight = s.commodities.reduce((total, item) => total + item.weightTotal, 0);
                   const missingDate = !s.shipDate || s.shipDate === "TBD";
                   const laneStr = formatLaneUpper(s.origin, s.dest, s.stops);
 
                   return (
+                    <React.Fragment key={s.id}>
                     <tr
-                      key={s.id}
                       className="transition-colors hover:bg-[var(--pf-surface-hover)]"
                       style={{ borderBottom: "1px solid var(--pf-border)" }}
                     >
-                      {/* 1. Checkbox */}
                       <td className="py-3 pl-3.5 pr-2">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.has(s.id)}
-                          onChange={(e) => {
-                            const next = new Set(selectedIds);
-                            if (e.target.checked) next.add(s.id);
-                            else next.delete(s.id);
-                            setSelectedIds(next);
-                          }}
-                          className="rounded"
-                          aria-label={`Select load #${s.id}`}
-                        />
+                        <button type="button" aria-label={`Details for load #${s.id}`}
+                          aria-expanded={detailId === s.id} onClick={() => setDetailId(detailId === s.id ? null : s.id)}>
+                          <ChevronRight size={16} className={detailId === s.id ? "rotate-90" : ""} />
+                        </button>
                       </td>
 
                       {/* 2. Customer */}
@@ -1183,6 +1183,17 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                       </td>
 
                       {/* 9. Sell */}
+                      <td className="py-3 px-2 whitespace-nowrap">{s.delivDateIso || s.stops.at(-1)?.readyDate || s.delivDate || "—"}</td>
+                      <td className="py-3 px-2 whitespace-nowrap">
+                        {s.equip || "—"}
+                        <div>{weight > 0 ? `${weight.toLocaleString()} lb` : "Weight unavailable"}</div>
+                      </td>
+                      <td className="py-3 px-2 whitespace-nowrap">
+                        {s.po && <div>PO {s.po}</div>}
+                        {s.bol && <div>BOL {s.bol}</div>}
+                        {s.pro && <div>PRO {s.pro}</div>}
+                        {!s.po && !s.bol && !s.pro && "—"}
+                      </td>
                       <td
                         className="py-3 px-2 text-right font-mono font-bold whitespace-nowrap"
                         style={{ color: "var(--pf-text)" }}
@@ -1292,6 +1303,29 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                         </div>
                       </td>
                     </tr>
+                    {detailId === s.id && (
+                      <tr><td colSpan={15} className="px-4 py-3">
+                        <div className="flex flex-wrap gap-6">
+                          {s.stops.map((stop, index) => (
+                            <div key={index}>
+                              <strong>{index + 1}. {stop.stopType}</strong>
+                              <div>{stop.companyName}</div>
+                              <div>{[stop.streetAddress, stop.city, stop.state, stop.zipCode].filter(Boolean).join(", ")}</div>
+                              <div>{stop.readyDate}</div>
+                            </div>
+                          ))}
+                          <div>
+                            <strong>Tracking &amp; documents</strong>
+                            <div>{s.currentLocation || s.location || "Location unavailable"}</div>
+                            {s.driverPhone && <div>Driver {s.driverPhone}</div>}
+                            {s.containerNumber && <div>Container {s.containerNumber}</div>}
+                            <div>PODs on file: {s.podCount}</div>
+                            {s.operationalNote && <div>{s.operationalNote}</div>}
+                          </div>
+                        </div>
+                      </td></tr>
+                    )}
+                    </React.Fragment>
                   );
                 })
               )}

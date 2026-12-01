@@ -605,6 +605,13 @@ export const SHIPMENT_SELECT_COLS =
 
 export const DEFAULT_CRM_LEADS_WEBHOOK_URL = "https://salesops-dashboard-coral-seven.vercel.app/api/webhooks/leads";
 
+function dispatchDirectory(sb: SupabaseClient, countOnly = false) {
+  return sb.from("shipments")
+    .select(SHIPMENT_SELECT_COLS, { count: "exact", head: countOnly })
+    .not("customer_name", "ilike", "%quality sausage%")
+    .not("customer_name", "ilike", "%qualitysausage%");
+}
+
 const SEEDED_CRM_LEADS: CrmLeadItem[] = [
   {
     id: "crm-1",
@@ -1073,7 +1080,7 @@ export function mapSupabaseShipmentRow(
     delivDate: delivDateIso ? extractDateShort(delivDateIso) : existing?.delivDate || "",
     ...(shipDateIso ? { shipDateIso } : {}),
     ...(delivDateIso ? { delivDateIso } : {}),
-    equip: String(r.equipment_type || existing?.equip || "53 ft Van | Dry"),
+    equip: String(r.equipment_type || existing?.equip || ""),
     trailerSize: existing?.trailerSize || "Full",
     mileage: existing?.mileage || 0,
     sell: sellVal,
@@ -1105,6 +1112,7 @@ export function mapSupabaseShipmentRow(
 }
 
 export interface ShipmentsPageQuery {
+  pickupDate?: string;
   page?: number;
   pageSize?: number;
   status?: string;
@@ -1671,9 +1679,9 @@ class OpsStore {
           apTasksRes,
           intakeDraftsRes,
         ] = await Promise.all([
-          sb.from("shipments").select("id", { count: "exact", head: true }),
-          sb.from("shipments").select("id", { count: "exact", head: true }).eq("status", "Delivered"),
-          sb.from("shipments").select("id", { count: "exact", head: true }).ilike("status", "Cancel%"),
+          dispatchDirectory(sb, true),
+          dispatchDirectory(sb, true).in("status", ["Delivered", "Complete"]),
+          dispatchDirectory(sb, true).ilike("status", "Cancel%"),
           sb
             .from("shipments")
             .select("status,sell,buy,ship_date,delivery_date,customer_name")
@@ -2194,22 +2202,20 @@ class OpsStore {
     const search = String(params.search || "").trim();
     const sortBy = String(params.sortBy || "shipDate").trim();
     const sortAsc = String(params.sortDir || "desc").toLowerCase() === "asc";
+    const pickupDate = params.pickupDate?.trim();
 
     const sb = this.getSupabase();
     if (sb && this.supabaseConnected) {
-      let q = sb
-        .from("shipments")
-        .select(SHIPMENT_SELECT_COLS, { count: "exact" })
-        .not("customer_name", "ilike", "%quality sausage%")
-        .not("customer_name", "ilike", "%qualitysausage%");
+      let q = dispatchDirectory(sb);
 
+      if (pickupDate) q = q.eq("ship_date", pickupDate);
       if (view === "active") {
         q = q.in("status", ["Committed", "Dispatched", "In Transit", "Quote"]);
       }
 
       if (statusLower && statusLower !== "all") {
         if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
-          q = q.eq("status", "Committed").eq("carrier_name", "");
+          q = q.eq("status", "Committed").or('carrier_name.is.null,carrier_name.eq.""');
         } else if (
           statusLower === "committed (covered)" ||
           statusLower === "covered" ||
@@ -2266,6 +2272,7 @@ class OpsStore {
       };
       const dbSortCol = sortColumnMap[sortBy] || "ship_date";
       q = q.order(dbSortCol, { ascending: sortAsc }).order("updated_at", { ascending: false });
+      if (dbSortCol !== "shipment_id") q = q.order("shipment_id", { ascending: true });
 
       const fromIdx = (page - 1) * pageSize;
       const { data, count, error } = await q.range(fromIdx, fromIdx + pageSize - 1);
@@ -2301,6 +2308,7 @@ class OpsStore {
           items,
           rows: items,
           total: count ?? items.length,
+          source: "mirror",
           page,
           pageSize,
           statusCounts,
@@ -2330,6 +2338,7 @@ class OpsStore {
     };
 
     const filtered = allRows.filter((s) => {
+      if (pickupDate && (s.shipDateIso || s.stops[0]?.readyDate) !== pickupDate) return false;
       if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
       if (statusLower && statusLower !== "all") {
         if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
@@ -2381,6 +2390,7 @@ class OpsStore {
       items,
       rows: items,
       total,
+      source: "snapshot",
       page,
       pageSize,
       statusCounts,
