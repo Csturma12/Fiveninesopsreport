@@ -994,7 +994,7 @@ export function mapSupabaseShipmentRow(
   const detectedContainers = extractContainerNumbers(`${poStr} ${bolStr} ${dbNotes} ${locStr}`);
   const containerNumber = detectedContainers[0] || existing?.containerNumber;
 
-  const shipDateIso = String(r.ship_date ?? existing?.shipDateIso ?? "").trim().slice(0, 10);
+  const shipDateIso = String(r.ship_date ?? (existing?.shipDateIso || existing?.stops[0]?.readyDate || "")).trim().slice(0, 10);
   const delivDateIso = String(r.delivery_date ?? existing?.delivDateIso ?? "").trim().slice(0, 10);
 
   const puResolved = resolveFacilityStopInfo(fromCity, fromState, customerName, facilities);
@@ -1080,7 +1080,7 @@ export function mapSupabaseShipmentRow(
     delivDate: delivDateIso ? extractDateShort(delivDateIso) : existing?.delivDate || "",
     ...(shipDateIso ? { shipDateIso } : {}),
     ...(delivDateIso ? { delivDateIso } : {}),
-    equip: String(r.equipment_type || existing?.equip || ""),
+    equip: String(r.equipment_type || existing?.equip || "53 ft Van | Dry"),
     trailerSize: existing?.trailerSize || "Full",
     mileage: existing?.mileage || 0,
     sell: sellVal,
@@ -2206,56 +2206,67 @@ class OpsStore {
 
     const sb = this.getSupabase();
     if (sb && this.supabaseConnected) {
-      let q = dispatchDirectory(sb);
+      const stopDateIds = pickupDate ? this.shipments
+        .filter((s) => (s.shipDateIso || s.stops[0]?.readyDate) === pickupDate)
+        .map((s) => JSON.stringify(s.id)) : [];
+      const directory = (statusLower: string, countOnly = false) => {
+        let q = dispatchDirectory(sb, countOnly);
 
-      if (pickupDate) q = q.eq("ship_date", pickupDate);
-      if (view === "active") {
-        q = q.in("status", ["Committed", "Dispatched", "In Transit", "Quote"]);
-      }
-
-      if (statusLower && statusLower !== "all") {
-        if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
-          q = q.eq("status", "Committed").or('carrier_name.is.null,carrier_name.eq.""');
-        } else if (
-          statusLower === "committed (covered)" ||
-          statusLower === "covered" ||
-          statusLower === "assigned"
-        ) {
-          q = q.eq("status", "Committed").neq("carrier_name", "");
-        } else if (statusLower === "committed") {
-          q = q.eq("status", "Committed");
-        } else if (statusLower === "dispatched") {
-          q = q.eq("status", "Dispatched");
-        } else if (statusLower === "in transit" || statusLower === "in_transit") {
-          q = q.or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
-        } else if (statusLower === "delivered" || statusLower === "complete") {
-          q = q.in("status", ["Delivered", "Complete"]);
-        } else if (statusLower === "cancelled" || statusLower === "canceled") {
-          q = q.ilike("status", "Cancel%");
-        } else if (statusLower === "quote") {
-          q = q.eq("status", "Quote");
+        if (pickupDate) {
+          q = stopDateIds.length
+            ? q.or(`ship_date.eq.${pickupDate},and(ship_date.is.null,shipment_id.in.(${stopDateIds.join(",")}))`)
+            : q.eq("ship_date", pickupDate);
         }
-      }
-
-      if (search) {
-        const cleanQ = search.replace(/[,%()'"\\]/g, " ").trim();
-        if (cleanQ) {
-          q = q.or(
-            [
-              `shipment_id.ilike.%${cleanQ}%`,
-              `customer_name.ilike.%${cleanQ}%`,
-              `carrier_name.ilike.%${cleanQ}%`,
-              `customer_po.ilike.%${cleanQ}%`,
-              `shipper_reference.ilike.%${cleanQ}%`,
-              `carrier_pro_number.ilike.%${cleanQ}%`,
-              `from_city.ilike.%${cleanQ}%`,
-              `from_state.ilike.%${cleanQ}%`,
-              `to_city.ilike.%${cleanQ}%`,
-              `to_state.ilike.%${cleanQ}%`,
-            ].join(","),
-          );
+        if (view === "active") {
+          q = q.in("status", ["Committed", "Dispatched", "In Transit", "Quote"]);
         }
-      }
+
+        if (search) {
+          const cleanQ = search.replace(/[,%()'"\\]/g, " ").trim();
+          if (cleanQ) {
+            q = q.or(
+              [
+                `shipment_id.ilike.%${cleanQ}%`,
+                `customer_name.ilike.%${cleanQ}%`,
+                `carrier_name.ilike.%${cleanQ}%`,
+                `customer_po.ilike.%${cleanQ}%`,
+                `shipper_reference.ilike.%${cleanQ}%`,
+                `carrier_pro_number.ilike.%${cleanQ}%`,
+                `from_city.ilike.%${cleanQ}%`,
+                `from_state.ilike.%${cleanQ}%`,
+                `to_city.ilike.%${cleanQ}%`,
+                `to_state.ilike.%${cleanQ}%`,
+              ].join(","),
+            );
+          }
+        }
+
+        if (statusLower && statusLower !== "all") {
+          if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
+            q = q.eq("status", "Committed").or('carrier_name.is.null,carrier_name.eq.""');
+          } else if (
+            statusLower === "committed (covered)" ||
+            statusLower === "covered" ||
+            statusLower === "assigned"
+          ) {
+            q = q.eq("status", "Committed").neq("carrier_name", "");
+          } else if (statusLower === "committed") {
+            q = q.eq("status", "Committed");
+          } else if (statusLower === "dispatched") {
+            q = q.eq("status", "Dispatched");
+          } else if (statusLower === "in transit" || statusLower === "in_transit") {
+            q = q.or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
+          } else if (statusLower === "delivered" || statusLower === "complete") {
+            q = q.in("status", ["Delivered", "Complete"]);
+          } else if (statusLower === "cancelled" || statusLower === "canceled") {
+            q = q.ilike("status", "Cancel%");
+          } else if (statusLower === "quote") {
+            q = q.eq("status", "Quote");
+          }
+        }
+        return q;
+      };
+      let q = directory(statusLower);
 
       const sortColumnMap: Record<string, string> = {
         shipDate: "ship_date",
@@ -2303,6 +2314,24 @@ class OpsStore {
           Cancelled: c.cancelled,
         };
 
+        if (pickupDate || search || view === "active") {
+          const tabs = ["all", "Needs Truck", "Committed (Covered)", "Dispatched", "In Transit", "Delivered", "Cancelled"];
+          await Promise.all(tabs.map(async (tab) => {
+            const key = tab.toLowerCase();
+            if (key === statusLower && count !== null) {
+              statusCounts[tab] = count;
+              return;
+            }
+            const result = await directory(key, true).throwOnError();
+            statusCounts[tab] = result.count ?? 0;
+          }));
+          statusCounts["Needs truck"] = statusCounts["Needs Truck"];
+          statusCounts["In transit"] = statusCounts["In Transit"];
+          statusCounts.Committed = statusCounts["Needs Truck"] + statusCounts["Committed (Covered)"];
+          statusCounts.Assigned = statusCounts["Committed (Covered)"] + statusCounts.Dispatched;
+          statusCounts.active = statusCounts.Committed + statusCounts.Dispatched + statusCounts["In Transit"];
+        }
+
         return {
           ok: true as const,
           items,
@@ -2317,9 +2346,17 @@ class OpsStore {
     }
 
     // In-memory pagination (offline / unit tests)
-    const allRows = this.shipments.filter(
-      (s) => !this.deletedShipmentIds.has(s.id) && !isHiddenCustomer(s.customer),
-    );
+    const allRows = this.shipments.filter((s) => {
+      if (this.deletedShipmentIds.has(s.id) || isHiddenCustomer(s.customer)) return false;
+      if (pickupDate && (s.shipDateIso || s.stops[0]?.readyDate) !== pickupDate) return false;
+      if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
+      if (search) {
+        const ql = search.toLowerCase();
+        const hay = `${s.id} ${s.customer} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.origin} ${s.dest} ${s.containerNumber || ""}`.toLowerCase();
+        if (!hay.includes(ql)) return false;
+      }
+      return true;
+    });
     const statusCounts: Record<string, number> = {
       all: allRows.length,
       active: allRows.filter((s) => s.stage !== "Delivered" && s.stage !== "Cancelled").length,
@@ -2338,8 +2375,6 @@ class OpsStore {
     };
 
     const filtered = allRows.filter((s) => {
-      if (pickupDate && (s.shipDateIso || s.stops[0]?.readyDate) !== pickupDate) return false;
-      if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
       if (statusLower && statusLower !== "all") {
         if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
           if (s.stage !== "Needs truck") return false;
@@ -2360,11 +2395,6 @@ class OpsStore {
         } else if (statusLower === "quote") {
           if (!/quote/i.test(s.rawStatus)) return false;
         }
-      }
-      if (search) {
-        const ql = search.toLowerCase();
-        const hay = `${s.id} ${s.customer} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.origin} ${s.dest} ${s.containerNumber || ""}`.toLowerCase();
-        if (!hay.includes(ql)) return false;
       }
       return true;
     });

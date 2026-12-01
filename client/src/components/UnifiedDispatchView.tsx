@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isHiddenCustomer, type CarrierOption, type OpsShipment } from "@shared/tai-webhook-schema";
 import {
   ArrowUpDown,
@@ -400,7 +400,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       .catch(() => {});
   }, []);
 
-  const fetchServerLoads = useCallback(async () => {
+  const loadCurrentPage = useCallback(async () => {
     const request = ++latestPageRequest.current;
     setLoadingPage(true);
     try {
@@ -459,10 +459,16 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
     }
   }, [page, pageSize, viewMode, activeTab, effectiveSearch, pickupDate, sortBy, sortDir]);
 
-  useEffect(() => {
-    void fetchServerLoads();
-    return () => { latestPageRequest.current++; };
-  }, [fetchServerLoads, shipments]);
+  const currentLoader = useRef<(() => Promise<void>) | null>(null);
+  useLayoutEffect(() => {
+    currentLoader.current = loadCurrentPage;
+    return () => {
+      currentLoader.current = null;
+      latestPageRequest.current++;
+    };
+  }, [loadCurrentPage]);
+  const fetchServerLoads = useCallback(() => currentLoader.current?.(), []);
+  useEffect(() => { void loadCurrentPage(); }, [loadCurrentPage, shipments]);
 
   // Reset to page 1 when filters/search change
   useEffect(() => {
@@ -470,18 +476,19 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   }, [viewMode, activeTab, effectiveSearch, pickupDate, sortBy, sortDir]);
 
   // Fallback client-side filtering & sorting while server page loads or in offline mode
-  const fallbackRows = useMemo(() => {
-    const base = (shipments as LiveOpsShipment[]).filter((s) => {
+  const fallbackScope = useMemo(() =>
+    (shipments as LiveOpsShipment[]).filter((s) => {
       if (isHiddenCustomer(s.customer)) return false;
       if (pickupDate && (s.shipDateIso || s.stops?.[0]?.readyDate) !== pickupDate) return false;
-      if (!matchesClientTab(s, activeTab, viewMode)) return false;
+      if (!matchesClientTab(s, "All", viewMode)) return false;
       if (!effectiveSearch) return true;
       const q = effectiveSearch.toLowerCase();
       return `${s.id} ${s.customer} ${s.origin} ${s.dest} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.containerNumber || ""}`
         .toLowerCase()
         .includes(q);
-    });
-
+    }), [shipments, viewMode, effectiveSearch, pickupDate]);
+  const fallbackRows = useMemo(() => {
+    const base = fallbackScope.filter((s) => matchesClientTab(s, activeTab, viewMode));
     const dir = sortDir === "asc" ? 1 : -1;
     return [...base].sort((a, b) => {
       if (sortBy === "customerName") return a.customer.localeCompare(b.customer) * dir;
@@ -493,7 +500,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       const db = b.shipDateIso || b.stops?.[0]?.readyDate || b.shipDate || "";
       return da.localeCompare(db) * dir;
     });
-  }, [shipments, activeTab, viewMode, effectiveSearch, pickupDate, sortBy, sortDir]);
+  }, [fallbackScope, activeTab, viewMode, sortBy, sortDir]);
 
   const rowsToRender = serverRows !== null ? serverRows : fallbackRows.slice((page - 1) * pageSize, page * pageSize);
   const totalCount = serverTotal ?? fallbackRows.length;
@@ -503,6 +510,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   }, [loadingPage, page, totalPages]);
 
   const tabCount = (tab: FilterTabId): number => {
+    if (serverRows === null && (pickupDate || effectiveSearch || viewMode === "active")) {
+      return fallbackScope.filter((s) => matchesClientTab(s, tab, viewMode)).length;
+    }
     const sc = serverStatusCounts;
     if (tab === "All") {
       return sc.All ?? sc.all ?? sc.total ?? counts?.totalShipments ?? shipments.length;

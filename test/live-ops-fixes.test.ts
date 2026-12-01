@@ -122,10 +122,12 @@ test("dispatch filters pickup date before counting and paging the snapshot", asy
     const page = await get(`pickupDate=${date}&pageSize=1`);
     assert.equal(page.source, "snapshot");
     assert.equal(page.total, expected.length);
+    assert.equal(page.statusCounts.all, expected.length);
     assert.equal(page.items.length, 1);
     assert.equal(pickup(page.items[0]), date);
     const empty = await get(`pickupDate=${date}&search=nonexistent-customer`);
     assert.equal(empty.total, 0);
+    assert.ok(Object.values(empty.statusCounts).every((count) => count === 0));
     assert.deepEqual(empty.items, []);
   });
 });

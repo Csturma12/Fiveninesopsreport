@@ -941,14 +941,17 @@ export const App: React.FC = () => {
     );
   }
 
+  const bootstrapNotice = bootstrapError ? (
+    <div role="alert" className="px-4 py-2 text-sm">
+      {bootstrapError} {data && "Showing the last loaded dashboard."}{" "}
+      <button className="underline" onClick={() => void refreshBootstrap()}>Retry</button>
+    </div>
+  ) : null;
+
   if (!data) {
     return (
       <div data-theme={theme} className="pf-app min-h-screen flex items-center justify-center text-sm font-mono">
-        {bootstrapError ? (
-          <div role="alert">
-            {bootstrapError} <button className="underline" onClick={() => void refreshBootstrap()}>Retry</button>
-          </div>
-        ) : "Loading Five Nines Operations Platform…"}
+        {bootstrapNotice || "Loading Five Nines Operations Platform…"}
       </div>
     );
   }
@@ -994,6 +997,7 @@ export const App: React.FC = () => {
   if (isStandalonePanelLocation(location)) {
     return (
       <div data-theme="dark" className="tk-panel h-screen w-full overflow-hidden flex flex-col">
+        {bootstrapNotice}
         {podFileInput}
         <div className="flex-1 min-h-0">
           <GmailToolkitPanel
@@ -1083,6 +1087,7 @@ export const App: React.FC = () => {
       <div className="pf-brand-rule shrink-0" />
 
       {toastBanner}
+      {bootstrapNotice}
 
       <div className="flex-1 flex min-h-0">
         {/* Left Consolidated Sidebar — Matched Deep Charcoal Canvas + fivenineslogistics.com Accents */}
