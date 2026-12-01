@@ -969,9 +969,14 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   app.get("/api/loads", async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
     const pickupDate = req.query.pickupDate;
-    if (pickupDate && (typeof pickupDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(pickupDate))) {
-      res.status(400).json({ ok: false, message: "Pickup date must use YYYY-MM-DD." });
-      return;
+    if (pickupDate) {
+      const parsed = typeof pickupDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pickupDate)
+        ? Date.parse(pickupDate)
+        : NaN;
+      if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== pickupDate) {
+        res.status(400).json({ ok: false, message: "Use a valid pickup date in YYYY-MM-DD format." });
+        return;
+      }
     }
     const pageResult = await store.queryShipmentsPage({
       page: Number(req.query.page) || 1,

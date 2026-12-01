@@ -129,6 +129,11 @@ test("dispatch filters pickup date before counting and paging the snapshot", asy
     assert.equal(empty.total, 0);
     assert.ok(Object.values(empty.statusCounts).every((count) => count === 0));
     assert.deepEqual(empty.items, []);
+    for (const invalid of ["2025-02-31", "2026-02-29", "2026-13-01", "invalid"]) {
+      const response = await fetch(`${base}/api/loads?pickupDate=${invalid}`);
+      assert.equal(response.status, 400, invalid);
+    }
+    await get("pickupDate=2028-02-29");
   });
 });
 
