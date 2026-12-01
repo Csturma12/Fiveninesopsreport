@@ -254,6 +254,66 @@ test("GET /api/loads paging, PATCH /api/loads/:id full edit w/ live TAI writebac
   );
 });
 
+test("sell and status edits keep the original values until TAI accepts them", async () => {
+  const shipment = store.shipments.find((item) => item.id === "132742212")!;
+  const original = structuredClone(shipment);
+  const calls: string[] = [];
+  let taiStatus = 400;
+  const fetchImpl: typeof fetch = async (url) => {
+    calls.push(String(url).split("/").at(-1)!);
+    return new Response("fixture response", { status: taiStatus });
+  };
+  const options = {
+    bookingOptions: { billingWriteEnabled: true },
+    helperOptions: {
+      credential: FIXTURE_CRED,
+      baseUrl: "https://tai.fixture.test",
+      liveAllowed: true,
+      writebackEnabled: true,
+      supabaseClient: null,
+      fetchImpl,
+    },
+  };
+  const requestedStatus = original.rawStatus === "Delivered" ? "Cancelled" : "Delivered";
+  const edit = (url: string, method: string, patch: Record<string, unknown>) =>
+    fetch(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  try {
+    await withServer(options, async (baseUrl) => {
+      const loadUrl = `${baseUrl}/api/loads/${shipment.id}`;
+      const refused = await edit(loadUrl, "PATCH", { sell: original.sell + 100, status: requestedStatus });
+      assert.equal(refused.status, 502);
+      assert.deepEqual(calls, ["ShipmentCharges", "Tracking"]);
+      assert.equal(shipment.sell, original.sell);
+      assert.equal(shipment.rawStatus, original.rawStatus);
+
+      const checkCall = await edit(`${loadUrl}/check-call`, "POST", { status: requestedStatus, note: "Driver called" });
+      assert.equal(checkCall.status, 502);
+      assert.equal(shipment.rawStatus, original.rawStatus);
+      assert.equal(shipment.operationalNote, "Driver called");
+
+      taiStatus = 200;
+      const accepted = await edit(`${loadUrl}/sell`, "POST", { sellRate: original.sell + 100 });
+      assert.equal(accepted.status, 200);
+      assert.equal(calls.at(-1), "ShipmentCharges");
+      assert.equal(shipment.sell, original.sell + 100);
+    });
+    await withServer({ ...options, helperOptions: { ...options.helperOptions, liveAllowed: false } }, async (baseUrl) => {
+      const before = calls.length;
+      const blocked = await edit(`${baseUrl}/api/loads/${shipment.id}`, "PATCH", { status: requestedStatus });
+      assert.equal(blocked.status, 503);
+      assert.match((await blocked.json()).message, /ALLOW_LIVE_TAI_WRITES/);
+      assert.equal(calls.length, before);
+      assert.equal(shipment.rawStatus, original.rawStatus);
+    });
+  } finally {
+    Object.assign(shipment, original);
+  }
+});
+
 test("POST /api/inbox/ingest + /api/inbox/sync + buildValidGmailPermalink deduplicate, extract fields, and build valid Gmail URLs", async () => {
   assert.equal(
     buildValidGmailPermalink({ threadId: "1933f0a9c8b41e22", subject: "Tender" }),

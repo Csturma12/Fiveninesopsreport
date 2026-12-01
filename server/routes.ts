@@ -1183,18 +1183,19 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   // Real TAI POD upload (GET preflight → POST /DocumentAttachments → GET read-back). See tai-pod-routes.ts.
   registerPodUploadRoute(app);
 
-  app.post("/api/loads/:id/sell", (req: Request, res: Response) => {
-    const s = store.shipments.find((x) => x.id === req.params.id);
-    if (!s) {
-      res.status(404).json({ ok: false, message: "Shipment not found" });
+  app.post("/api/loads/:id/sell", async (req: Request, res: Response) => {
+    const input = req.body?.sellRate;
+    if ((typeof input !== "number" && typeof input !== "string") || String(input).trim() === "") {
+      res.status(400).json({ ok: false, message: "Enter a valid customer sell rate." });
       return;
     }
-    const newSell = Math.max(0, Number(req.body?.sellRate) || 0);
-    s.sell = newSell;
-    delete s.mismatchNote;
-    s.writebackState = `Local Sell updated to $${newSell.toLocaleString()} (TAI ShipmentCharges PUT gated on staff API permission)`;
-    store.kpis.tmsMismatches = Math.max(0, store.kpis.tmsMismatches - 1);
-    res.json({ ok: true, shipment: s, message: `Updated #${s.id} sell to $${newSell.toLocaleString()}` });
+    const actor = req.staffUser?.email ? `fivenines-ops:${req.staffUser.email}` : "fivenines-ops";
+    const result = await updateShipmentFull(String(req.params.id), { sellRate: input, pushToTai: true }, {
+      ...options.helperOptions,
+      billingWriteEnabled: options.bookingOptions?.billingWriteEnabled,
+      actor,
+    });
+    res.status(result.status).json(result);
   });
 
   app.post("/api/loads/:id/note", async (req: Request, res: Response) => {
@@ -2013,20 +2014,27 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     }
 
     const poOverride = String(bodyObj.po ?? bodyObj.customerPO ?? item.extractedFields?.customerPO ?? item.extractedPo ?? "").trim();
-    const sellOverride = Number(bodyObj.sellRate ?? item.extractedFields?.sellRate ?? 0) || 0;
     const buyOverride = Number(bodyObj.buyRate ?? item.extractedFields?.buyRate ?? 0) || 0;
     const noteOverride = String(
       bodyObj.operationalNote ?? bodyObj.note ?? item.operationalNote ?? item.extractedFields?.notes ?? "",
     ).trim();
 
     if (hasExplicitOverrides && item.loadId !== "NEW") {
+      const reviewedSell = bodyObj.sellRate;
+      const reviewedBuy = bodyObj.buyRate;
+      if (reviewedSell !== undefined &&
+        ((typeof reviewedSell !== "number" && typeof reviewedSell !== "string") ||
+          String(reviewedSell).trim() === "" || !Number.isFinite(Number(reviewedSell)) || Number(reviewedSell) < 0)) {
+        res.status(400).json({ ok: false, message: "Enter a valid customer sell rate." });
+        return;
+      }
       const actor = req.staffUser?.email ? `fivenines-ops:${req.staffUser.email}` : "fivenines-ops";
       const updated = await updateShipmentFull(
         item.loadId,
         {
           ...(poOverride ? { po: poOverride } : {}),
-          ...(sellOverride > 0 ? { sell: sellOverride } : {}),
-          ...(buyOverride > 0 ? { buy: buyOverride } : {}),
+          ...(reviewedSell !== undefined ? { sell: Number(reviewedSell) } : {}),
+          ...(reviewedBuy !== undefined && buyOverride > 0 ? { buy: buyOverride } : {}),
           ...(noteOverride ? { operationalNote: noteOverride } : {}),
         },
         {
@@ -2035,9 +2043,11 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
           actor,
         },
       );
-      item.applied = true;
-      broadcastOpsEvent("inbox_updated", { appliedId: item.id });
-      res.status(updated.ok ? 200 : updated.status).json({
+      if (updated.ok) {
+        item.applied = true;
+        broadcastOpsEvent("inbox_updated", { appliedId: item.id });
+      }
+      res.status(updated.status).json({
         ok: updated.ok,
         action: "email_fields_applied",
         shipment: updated.shipment,
@@ -2082,24 +2092,11 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
         });
         return;
       }
-      const amt = item.extractedAmount && item.extractedAmount > 0 ? item.extractedAmount : sellOverride;
-      if (s && amt > 0) {
-        if (amt >= s.sell) s.sell = amt;
-        else s.buy = amt;
-        delete s.mismatchNote;
-        if (item.operationalNote && !s.operationalNote) s.operationalNote = item.operationalNote;
-        s.writebackState = `Rates synced from email ($${s.sell.toLocaleString()} sell / $${s.buy.toLocaleString()} buy)`;
-      }
-      item.applied = true;
-      store.kpis.tmsMismatches = Math.max(0, store.kpis.tmsMismatches - 1);
-      broadcastOpsEvent("shipment_updated", { shipmentId: item.loadId });
-      broadcastOpsEvent("inbox_updated", { appliedId: item.id });
-      res.json({
-        ok: true,
-        action: "sell_updated",
+      res.status(422).json({
+        ok: false,
+        action: "rate_review_required",
         shipment: s,
-        email: item,
-        message: `Updated rates on Load #${item.loadId}${amt > 0 ? ` ($${amt.toLocaleString()})` : ""}`,
+        message: "Review the customer sell rate and carrier buy rate before applying this email.",
       });
       return;
     }

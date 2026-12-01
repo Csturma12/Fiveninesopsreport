@@ -663,49 +663,24 @@ export const App: React.FC = () => {
     }
     setSavingModalUpdate(true);
     try {
-      const patchPayload: Record<string, unknown> = {
-        pushToTai: true,
-      };
+      const patchPayload: Record<string, unknown> = {};
       if (reviewPoDraft.trim()) patchPayload.po = reviewPoDraft.trim();
-      if (reviewSellDraft.trim() !== "" && !Number.isNaN(Number(reviewSellDraft))) {
-        patchPayload.sell = Number(reviewSellDraft);
-      }
-      if (reviewBuyDraft.trim() !== "" && !Number.isNaN(Number(reviewBuyDraft))) {
-        patchPayload.buy = Number(reviewBuyDraft);
-      }
-      if (reviewNoteDraft.trim()) {
-        patchPayload.operationalNote = reviewNoteDraft.trim();
-      }
+      if (reviewSellDraft.trim() !== "") patchPayload.sellRate = reviewSellDraft.trim();
+      if (reviewBuyDraft.trim() !== "") patchPayload.buyRate = reviewBuyDraft.trim();
+      if (reviewNoteDraft.trim()) patchPayload.operationalNote = reviewNoteDraft.trim();
 
-      const [patchRes, applyRes] = await Promise.all([
-        fetch(`/api/loads/${encodeURIComponent(em.loadId)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          credentials: "include",
-          body: JSON.stringify(patchPayload),
-        }),
-        fetch(`/api/inbox/${encodeURIComponent(em.id)}/apply`, {
-          method: "POST",
-          credentials: "include",
-        }),
-      ]);
-
-      const patchJson = (await patchRes.json().catch(() => ({}))) as {
-        ok?: boolean;
-        message?: string;
-        taiWriteback?: { pushed?: boolean; message?: string };
-      };
-      const applyJson = (await applyRes.json().catch(() => ({}))) as { message?: string };
-
-      const ok = patchRes.ok && patchJson.ok !== false;
-      showToast(
-        patchJson.taiWriteback?.message ||
-          patchJson.message ||
-          applyJson.message ||
-          `Updated Load #${em.loadId} & pushed to TAI`,
-        ok ? "ok" : "error",
-      );
-      setReviewEmail((prev) => (prev && prev.id === em.id ? { ...prev, applied: true } : prev));
+      const response = await fetch(`/api/inbox/${encodeURIComponent(em.id)}/apply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(patchPayload),
+      });
+      const result = (await response.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = response.ok && result.ok === true;
+      showToast(result.message || (ok ? `Applied update for #${em.loadId}` : `Failed to update #${em.loadId}`), ok ? "ok" : "error");
+      if (ok) {
+        setReviewEmail((prev) => (prev && prev.id === em.id ? { ...prev, applied: true } : prev));
+      }
       await refreshBootstrap();
     } catch (err) {
       showToast(

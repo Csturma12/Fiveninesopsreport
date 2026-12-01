@@ -187,22 +187,6 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
       const rateVal = reviewRate[em.id] ?? em.extractedFields?.sellRate ?? em.extractedAmount ?? 0;
       const noteVal = reviewNote[em.id] ?? em.extractedFields?.notes ?? em.operationalNote ?? "";
 
-      if (em.loadId && em.loadId !== "NEW") {
-        await panelFetchJson(
-          `/api/loads/${encodeURIComponent(em.loadId)}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify({
-              ...(poVal ? { po: poVal } : {}),
-              ...(rateVal > 0 ? { sell: rateVal } : {}),
-              ...(noteVal ? { operationalNote: noteVal } : {}),
-              pushToTai: true,
-            }),
-          },
-          apiCtx,
-        );
-      }
-
       const { ok, data } = await panelFetchJson<{ ok?: boolean; entry?: LoadEntry; message?: string }>(
         `/api/inbox/${encodeURIComponent(em.id)}/apply`,
         {
@@ -210,7 +194,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
           body: JSON.stringify({
             customerPO: poVal || undefined,
             sellRate: rateVal > 0 ? rateVal : undefined,
-            notes: noteVal || undefined,
+            operationalNote: noteVal || undefined,
           }),
         },
         apiCtx,
@@ -221,10 +205,12 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
         onNavigate("build-load");
       }
 
+      const applied = ok && data.ok === true;
       onToast(
-        ok && data.ok !== false
+        applied
           ? data.message || `Applied update from "${em.subject}"`
-          : `Updated Load #${em.loadId}`,
+          : data.message || `Failed to update Load #${em.loadId}`,
+        applied ? "ok" : "error",
       );
       await Promise.all([fetchServerInbox(), onRefreshBootstrap()]);
     } finally {
