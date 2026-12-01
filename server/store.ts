@@ -2299,7 +2299,7 @@ class OpsStore {
           .filter((s) => !isHiddenCustomer(s.customer));
 
         const c = this.liveCounts;
-        const statusCounts: Record<string, number> = {
+        let statusCounts: Record<string, number> = {
           all: c.totalShipments,
           active: c.uncoveredCommitted + c.coveredCommitted + c.dispatched + c.inTransit,
           "Needs Truck": c.uncoveredCommitted,
@@ -2315,21 +2315,27 @@ class OpsStore {
         };
 
         if (pickupDate || search || view === "active") {
+          statusCounts = {};
           const tabs = ["all", "Needs Truck", "Committed (Covered)", "Dispatched", "In Transit", "Delivered", "Cancelled"];
-          await Promise.all(tabs.map(async (tab) => {
+          await Promise.allSettled(tabs.map(async (tab) => {
             const key = tab.toLowerCase();
             if (key === statusLower && count !== null) {
               statusCounts[tab] = count;
               return;
             }
-            const result = await directory(key, true).throwOnError();
-            statusCounts[tab] = result.count ?? 0;
+            const result = await directory(key, true);
+            if (!result.error && result.count !== null) statusCounts[tab] = result.count;
           }));
-          statusCounts["Needs truck"] = statusCounts["Needs Truck"];
-          statusCounts["In transit"] = statusCounts["In Transit"];
-          statusCounts.Committed = statusCounts["Needs Truck"] + statusCounts["Committed (Covered)"];
-          statusCounts.Assigned = statusCounts["Committed (Covered)"] + statusCounts.Dispatched;
-          statusCounts.active = statusCounts.Committed + statusCounts.Dispatched + statusCounts["In Transit"];
+          const needsTruck = statusCounts["Needs Truck"];
+          const covered = statusCounts["Committed (Covered)"];
+          const inTransit = statusCounts["In Transit"];
+          if (needsTruck !== undefined) statusCounts["Needs truck"] = needsTruck;
+          if (inTransit !== undefined) statusCounts["In transit"] = inTransit;
+          if (needsTruck !== undefined && covered !== undefined) statusCounts.Committed = needsTruck + covered;
+          if (covered !== undefined && statusCounts.Dispatched !== undefined) statusCounts.Assigned = covered + statusCounts.Dispatched;
+          if (statusCounts.Committed !== undefined && statusCounts.Dispatched !== undefined && inTransit !== undefined) {
+            statusCounts.active = statusCounts.Committed + statusCounts.Dispatched + inTransit;
+          }
         }
 
         return {

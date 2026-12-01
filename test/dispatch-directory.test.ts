@@ -14,6 +14,9 @@ test("dispatch badge and paged mirror use the same customer scope", async (t) =>
         const isShipment = url.pathname.endsWith("/shipments");
         const scoped = url.searchParams.getAll("customer_name").includes("not.ilike.%quality sausage%");
         const dateFiltered = url.searchParams.getAll("or").some((expr) => expr.includes("ship_date.eq."));
+        if (dateFiltered && init?.method === "HEAD" && url.searchParams.getAll("status").includes("eq.Dispatched")) {
+          return new Response(null, { status: 503 });
+        }
         const count = dateFiltered ? 1 : isShipment ? (scoped ? 110 : 125) : 0;
         return new Response(init?.method === "HEAD" ? null : "[]", {
           headers: { "Content-Type": "application/json", "Content-Range": `*/${count}` },
@@ -36,6 +39,7 @@ test("dispatch badge and paged mirror use the same customer scope", async (t) =>
   assert.equal(filtered.total, 1);
   assert.equal(filtered.statusCounts.all, 1);
   assert.equal(filtered.statusCounts["Needs Truck"], 1);
+  assert.equal(filtered.statusCounts.Dispatched, undefined);
   assert.ok(requests.length > 1);
   for (const url of requests) {
     const expressions = url.searchParams.getAll("or");

@@ -509,9 +509,11 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
     if (!loadingPage && page > totalPages) setPage(totalPages);
   }, [loadingPage, page, totalPages]);
 
-  const tabCount = (tab: FilterTabId): number => {
-    if (serverRows === null && (pickupDate || effectiveSearch || viewMode === "active")) {
-      return fallbackScope.filter((s) => matchesClientTab(s, tab, viewMode)).length;
+  const tabCount = (tab: FilterTabId): number | undefined => {
+    if (pickupDate || effectiveSearch || viewMode === "active") {
+      return serverRows === null
+        ? fallbackScope.filter((s) => matchesClientTab(s, tab, viewMode)).length
+        : serverStatusCounts[tab === "All" ? "all" : tab];
     }
     const sc = serverStatusCounts;
     if (tab === "All") {
@@ -937,7 +939,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
               }
             >
               <span>{tab}</span>
-              <span className="font-mono text-[11px] opacity-90">{cnt.toLocaleString()}</span>
+              <span className="font-mono text-[11px] opacity-90">{cnt?.toLocaleString() ?? "—"}</span>
             </button>
           );
         })}
