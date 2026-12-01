@@ -1,4 +1,4 @@
-const INGEST_ENDPOINT = "https://fivenines-ops.fly.dev/api/inbox/ingest";
+const INGEST_ENDPOINT = "https://fivenines-gbots.fly.dev/api/inbox/ingest";
 const GMAIL_ORIGIN = "https://mail.google.com";
 
 chrome.sidePanel

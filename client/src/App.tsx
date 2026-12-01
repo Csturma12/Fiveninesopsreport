@@ -129,6 +129,7 @@ export const App: React.FC = () => {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [dockToolkit, setDockToolkit] = useState<boolean>(true);
   const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [bootstrapError, setBootstrapError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedLoadId, setExpandedLoadId] = useState<string | null>(null);
   const [inboxFilter, setInboxFilter] = useState<string>("all");
@@ -179,7 +180,11 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshBootstrap = useCallback(async () => {
-    const res = await fetch("/api/bootstrap", { credentials: "include" });
+    const res = await fetch("/api/bootstrap", { credentials: "include" }).catch(() => null);
+    if (!res) {
+      setBootstrapError("Could not reach the dashboard.");
+      return;
+    }
     if (res.status === 401) {
       const errJson = (await res.json().catch(() => ({}))) as { loginUrl?: string };
       const returnPath = `${window.location.pathname}${window.location.search}`;
@@ -194,7 +199,12 @@ export const App: React.FC = () => {
     }
     setAuthGateUrl(null);
     setAuthUnavailableMessage(null);
-    const json = (await res.json()) as BootstrapPayload;
+    const json = res.ok ? await res.json().catch(() => null) as BootstrapPayload | null : null;
+    if (!json?.mode || !json.kpis || !Array.isArray(json.shipments) || !Array.isArray(json.customers)) {
+      setBootstrapError("Could not load the dashboard data.");
+      return;
+    }
+    setBootstrapError("");
     if (json && Array.isArray(json.shipments)) {
       json.shipments = json.shipments.filter((s) => !isHiddenCustomer(s.customer));
     }
@@ -931,10 +941,17 @@ export const App: React.FC = () => {
     );
   }
 
+  const bootstrapNotice = bootstrapError ? (
+    <div role="alert" className="px-4 py-2 text-sm">
+      {bootstrapError} {data && "Showing the last loaded dashboard."}{" "}
+      <button className="underline" onClick={() => void refreshBootstrap()}>Retry</button>
+    </div>
+  ) : null;
+
   if (!data) {
     return (
       <div data-theme={theme} className="pf-app min-h-screen flex items-center justify-center text-sm font-mono">
-        Loading Five Nines Operations Platform…
+        {bootstrapNotice || "Loading Five Nines Operations Platform…"}
       </div>
     );
   }
@@ -980,6 +997,7 @@ export const App: React.FC = () => {
   if (isStandalonePanelLocation(location)) {
     return (
       <div data-theme="dark" className="tk-panel h-screen w-full overflow-hidden flex flex-col">
+        {bootstrapNotice}
         {podFileInput}
         <div className="flex-1 min-h-0">
           <GmailToolkitPanel
@@ -1069,6 +1087,7 @@ export const App: React.FC = () => {
       <div className="pf-brand-rule shrink-0" />
 
       {toastBanner}
+      {bootstrapNotice}
 
       <div className="flex-1 flex min-h-0">
         {/* Left Consolidated Sidebar — Matched Deep Charcoal Canvas + fivenineslogistics.com Accents */}
@@ -1474,7 +1493,7 @@ export const App: React.FC = () => {
                 carriers={data.carriers}
                 searchQuery={searchQuery}
                 expandedLoadId={expandedLoadId}
-                onToggleExpand={(id) => setExpandedLoadId(expandedLoadId === id ? null : id)}
+                onLoadFocused={() => setExpandedLoadId(null)}
                 onAssignCarrier={handleAssignCarrier}
                 onUploadPod={promptPodUpload}
                 onSaveNote={handleSaveLoadNote}

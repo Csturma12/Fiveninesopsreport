@@ -68,4 +68,4 @@ npm run dev
 - **Dashboard + Docked 410px Gmail Panel**: `http://127.0.0.1:5090`
 - **Local preview without Google sign-in**: leave `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` blank (or set `AUTH_DISABLED=true`) and keep `APP_BASE_URL` on `127.0.0.1`/`localhost`. The preview identity is only granted to requests arriving over a loopback socket and never in production.
 - **Standalone Gmail Side-Panel Route**: `http://127.0.0.1:5090/gmail-panel`
-- **Chrome MV3 Extension**: Update `gmail-extension/sidepanel.html` + `manifest.json` host to `https://fivenines-ops.fly.dev` when deployed, and load unpacked in `chrome://extensions`.
+- **Chrome MV3 extension** opens `https://fivenines-gbots.fly.dev` and sends captured Gmail messages to that dashboard. Load the `gmail-extension/` folder unpacked in `chrome://extensions`, or reload the existing extension after updating its files.

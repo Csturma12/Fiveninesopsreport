@@ -605,6 +605,13 @@ export const SHIPMENT_SELECT_COLS =
 
 export const DEFAULT_CRM_LEADS_WEBHOOK_URL = "https://salesops-dashboard-coral-seven.vercel.app/api/webhooks/leads";
 
+function dispatchDirectory(sb: SupabaseClient, countOnly = false) {
+  return sb.from("shipments")
+    .select(SHIPMENT_SELECT_COLS, { count: "exact", head: countOnly })
+    .not("customer_name", "ilike", "%quality sausage%")
+    .not("customer_name", "ilike", "%qualitysausage%");
+}
+
 const SEEDED_CRM_LEADS: CrmLeadItem[] = [
   {
     id: "crm-1",
@@ -987,7 +994,7 @@ export function mapSupabaseShipmentRow(
   const detectedContainers = extractContainerNumbers(`${poStr} ${bolStr} ${dbNotes} ${locStr}`);
   const containerNumber = detectedContainers[0] || existing?.containerNumber;
 
-  const shipDateIso = String(r.ship_date ?? existing?.shipDateIso ?? "").trim().slice(0, 10);
+  const shipDateIso = String(r.ship_date ?? (existing?.shipDateIso || existing?.stops[0]?.readyDate || "")).trim().slice(0, 10);
   const delivDateIso = String(r.delivery_date ?? existing?.delivDateIso ?? "").trim().slice(0, 10);
 
   const puResolved = resolveFacilityStopInfo(fromCity, fromState, customerName, facilities);
@@ -1105,6 +1112,7 @@ export function mapSupabaseShipmentRow(
 }
 
 export interface ShipmentsPageQuery {
+  pickupDate?: string;
   page?: number;
   pageSize?: number;
   status?: string;
@@ -1671,9 +1679,9 @@ class OpsStore {
           apTasksRes,
           intakeDraftsRes,
         ] = await Promise.all([
-          sb.from("shipments").select("id", { count: "exact", head: true }),
-          sb.from("shipments").select("id", { count: "exact", head: true }).eq("status", "Delivered"),
-          sb.from("shipments").select("id", { count: "exact", head: true }).ilike("status", "Cancel%"),
+          dispatchDirectory(sb, true),
+          dispatchDirectory(sb, true).in("status", ["Delivered", "Complete"]),
+          dispatchDirectory(sb, true).ilike("status", "Cancel%"),
           sb
             .from("shipments")
             .select("status,sell,buy,ship_date,delivery_date,customer_name")
@@ -2194,62 +2202,71 @@ class OpsStore {
     const search = String(params.search || "").trim();
     const sortBy = String(params.sortBy || "shipDate").trim();
     const sortAsc = String(params.sortDir || "desc").toLowerCase() === "asc";
+    const pickupDate = params.pickupDate?.trim();
 
     const sb = this.getSupabase();
     if (sb && this.supabaseConnected) {
-      let q = sb
-        .from("shipments")
-        .select(SHIPMENT_SELECT_COLS, { count: "exact" })
-        .not("customer_name", "ilike", "%quality sausage%")
-        .not("customer_name", "ilike", "%qualitysausage%");
+      const stopDateIds = pickupDate ? this.shipments
+        .filter((s) => (s.shipDateIso || s.stops[0]?.readyDate) === pickupDate)
+        .map((s) => JSON.stringify(s.id)) : [];
+      const directory = (statusLower: string, countOnly = false) => {
+        let q = dispatchDirectory(sb, countOnly);
 
-      if (view === "active") {
-        q = q.in("status", ["Committed", "Dispatched", "In Transit", "Quote"]);
-      }
-
-      if (statusLower && statusLower !== "all") {
-        if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
-          q = q.eq("status", "Committed").eq("carrier_name", "");
-        } else if (
-          statusLower === "committed (covered)" ||
-          statusLower === "covered" ||
-          statusLower === "assigned"
-        ) {
-          q = q.eq("status", "Committed").neq("carrier_name", "");
-        } else if (statusLower === "committed") {
-          q = q.eq("status", "Committed");
-        } else if (statusLower === "dispatched") {
-          q = q.eq("status", "Dispatched");
-        } else if (statusLower === "in transit" || statusLower === "in_transit") {
-          q = q.or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
-        } else if (statusLower === "delivered" || statusLower === "complete") {
-          q = q.in("status", ["Delivered", "Complete"]);
-        } else if (statusLower === "cancelled" || statusLower === "canceled") {
-          q = q.ilike("status", "Cancel%");
-        } else if (statusLower === "quote") {
-          q = q.eq("status", "Quote");
+        if (pickupDate) {
+          q = stopDateIds.length
+            ? q.or(`ship_date.eq.${pickupDate},and(ship_date.is.null,shipment_id.in.(${stopDateIds.join(",")}))`)
+            : q.eq("ship_date", pickupDate);
         }
-      }
-
-      if (search) {
-        const cleanQ = search.replace(/[,%()'"\\]/g, " ").trim();
-        if (cleanQ) {
-          q = q.or(
-            [
-              `shipment_id.ilike.%${cleanQ}%`,
-              `customer_name.ilike.%${cleanQ}%`,
-              `carrier_name.ilike.%${cleanQ}%`,
-              `customer_po.ilike.%${cleanQ}%`,
-              `shipper_reference.ilike.%${cleanQ}%`,
-              `carrier_pro_number.ilike.%${cleanQ}%`,
-              `from_city.ilike.%${cleanQ}%`,
-              `from_state.ilike.%${cleanQ}%`,
-              `to_city.ilike.%${cleanQ}%`,
-              `to_state.ilike.%${cleanQ}%`,
-            ].join(","),
-          );
+        if (view === "active") {
+          q = q.in("status", ["Committed", "Dispatched", "In Transit", "Quote"]);
         }
-      }
+
+        if (search) {
+          const cleanQ = search.replace(/[,%()'"\\]/g, " ").trim();
+          if (cleanQ) {
+            q = q.or(
+              [
+                `shipment_id.ilike.%${cleanQ}%`,
+                `customer_name.ilike.%${cleanQ}%`,
+                `carrier_name.ilike.%${cleanQ}%`,
+                `customer_po.ilike.%${cleanQ}%`,
+                `shipper_reference.ilike.%${cleanQ}%`,
+                `carrier_pro_number.ilike.%${cleanQ}%`,
+                `from_city.ilike.%${cleanQ}%`,
+                `from_state.ilike.%${cleanQ}%`,
+                `to_city.ilike.%${cleanQ}%`,
+                `to_state.ilike.%${cleanQ}%`,
+              ].join(","),
+            );
+          }
+        }
+
+        if (statusLower && statusLower !== "all") {
+          if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
+            q = q.eq("status", "Committed").or('carrier_name.is.null,carrier_name.eq.""');
+          } else if (
+            statusLower === "committed (covered)" ||
+            statusLower === "covered" ||
+            statusLower === "assigned"
+          ) {
+            q = q.eq("status", "Committed").neq("carrier_name", "");
+          } else if (statusLower === "committed") {
+            q = q.eq("status", "Committed");
+          } else if (statusLower === "dispatched") {
+            q = q.eq("status", "Dispatched");
+          } else if (statusLower === "in transit" || statusLower === "in_transit") {
+            q = q.or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
+          } else if (statusLower === "delivered" || statusLower === "complete") {
+            q = q.in("status", ["Delivered", "Complete"]);
+          } else if (statusLower === "cancelled" || statusLower === "canceled") {
+            q = q.ilike("status", "Cancel%");
+          } else if (statusLower === "quote") {
+            q = q.eq("status", "Quote");
+          }
+        }
+        return q;
+      };
+      let q = directory(statusLower);
 
       const sortColumnMap: Record<string, string> = {
         shipDate: "ship_date",
@@ -2266,6 +2283,7 @@ class OpsStore {
       };
       const dbSortCol = sortColumnMap[sortBy] || "ship_date";
       q = q.order(dbSortCol, { ascending: sortAsc }).order("updated_at", { ascending: false });
+      if (dbSortCol !== "shipment_id") q = q.order("shipment_id", { ascending: true });
 
       const fromIdx = (page - 1) * pageSize;
       const { data, count, error } = await q.range(fromIdx, fromIdx + pageSize - 1);
@@ -2281,7 +2299,7 @@ class OpsStore {
           .filter((s) => !isHiddenCustomer(s.customer));
 
         const c = this.liveCounts;
-        const statusCounts: Record<string, number> = {
+        let statusCounts: Record<string, number> = {
           all: c.totalShipments,
           active: c.uncoveredCommitted + c.coveredCommitted + c.dispatched + c.inTransit,
           "Needs Truck": c.uncoveredCommitted,
@@ -2296,11 +2314,36 @@ class OpsStore {
           Cancelled: c.cancelled,
         };
 
+        if (pickupDate || search || view === "active") {
+          statusCounts = {};
+          const tabs = ["all", "Needs Truck", "Committed (Covered)", "Dispatched", "In Transit", "Delivered", "Cancelled"];
+          await Promise.allSettled(tabs.map(async (tab) => {
+            const key = tab.toLowerCase();
+            if (key === statusLower && count !== null) {
+              statusCounts[tab] = count;
+              return;
+            }
+            const result = await directory(key, true);
+            if (!result.error && result.count !== null) statusCounts[tab] = result.count;
+          }));
+          const needsTruck = statusCounts["Needs Truck"];
+          const covered = statusCounts["Committed (Covered)"];
+          const inTransit = statusCounts["In Transit"];
+          if (needsTruck !== undefined) statusCounts["Needs truck"] = needsTruck;
+          if (inTransit !== undefined) statusCounts["In transit"] = inTransit;
+          if (needsTruck !== undefined && covered !== undefined) statusCounts.Committed = needsTruck + covered;
+          if (covered !== undefined && statusCounts.Dispatched !== undefined) statusCounts.Assigned = covered + statusCounts.Dispatched;
+          if (statusCounts.Committed !== undefined && statusCounts.Dispatched !== undefined && inTransit !== undefined) {
+            statusCounts.active = statusCounts.Committed + statusCounts.Dispatched + inTransit;
+          }
+        }
+
         return {
           ok: true as const,
           items,
           rows: items,
           total: count ?? items.length,
+          source: "mirror",
           page,
           pageSize,
           statusCounts,
@@ -2309,9 +2352,17 @@ class OpsStore {
     }
 
     // In-memory pagination (offline / unit tests)
-    const allRows = this.shipments.filter(
-      (s) => !this.deletedShipmentIds.has(s.id) && !isHiddenCustomer(s.customer),
-    );
+    const allRows = this.shipments.filter((s) => {
+      if (this.deletedShipmentIds.has(s.id) || isHiddenCustomer(s.customer)) return false;
+      if (pickupDate && (s.shipDateIso || s.stops[0]?.readyDate) !== pickupDate) return false;
+      if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
+      if (search) {
+        const ql = search.toLowerCase();
+        const hay = `${s.id} ${s.customer} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.origin} ${s.dest} ${s.containerNumber || ""}`.toLowerCase();
+        if (!hay.includes(ql)) return false;
+      }
+      return true;
+    });
     const statusCounts: Record<string, number> = {
       all: allRows.length,
       active: allRows.filter((s) => s.stage !== "Delivered" && s.stage !== "Cancelled").length,
@@ -2330,7 +2381,6 @@ class OpsStore {
     };
 
     const filtered = allRows.filter((s) => {
-      if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
       if (statusLower && statusLower !== "all") {
         if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
           if (s.stage !== "Needs truck") return false;
@@ -2351,11 +2401,6 @@ class OpsStore {
         } else if (statusLower === "quote") {
           if (!/quote/i.test(s.rawStatus)) return false;
         }
-      }
-      if (search) {
-        const ql = search.toLowerCase();
-        const hay = `${s.id} ${s.customer} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.origin} ${s.dest} ${s.containerNumber || ""}`.toLowerCase();
-        if (!hay.includes(ql)) return false;
       }
       return true;
     });
@@ -2381,6 +2426,7 @@ class OpsStore {
       items,
       rows: items,
       total,
+      source: "snapshot",
       page,
       pageSize,
       statusCounts,
