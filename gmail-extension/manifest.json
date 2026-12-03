@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Five Nines Freight Toolkit (Compact v2)",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Keyless MV3 Gmail side-panel shell for Primary Freight / Five Nines Operations with Gmail thread & attachment capture, reply insertion, and hosted toolkit deep-linking.",
   "permissions": [
     "sidePanel",
@@ -12,7 +12,7 @@
   ],
   "host_permissions": [
     "https://mail.google.com/*",
-    "https://fivenines-ops.fly.dev/*"
+    "https://fivenines-gbots.fly.dev/*"
   ],
   "background": {
     "service_worker": "background.js"

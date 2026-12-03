@@ -108,6 +108,35 @@ test("mapTaiStatusToStage and deriveRateconStatus handle Covered Committed, Canc
   assert.equal(cancelledRow.stage, "Cancelled");
 });
 
+test("dispatch filters pickup date before counting and paging the snapshot", async () => {
+  const sample = store.shipments.find((s) => s.shipDateIso || s.stops[0]?.readyDate)!;
+  const pickup = (s: typeof sample) => s.shipDateIso || s.stops[0]?.readyDate;
+  const date = pickup(sample)!;
+  const expected = store.shipments.filter((s) => pickup(s) === date && !isHiddenCustomer(s.customer));
+  await withServer({}, async (base) => {
+    const get = async (query: string) => {
+      const response = await fetch(`${base}/api/loads?${query}`);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const page = await get(`pickupDate=${date}&pageSize=1`);
+    assert.equal(page.source, "snapshot");
+    assert.equal(page.total, expected.length);
+    assert.equal(page.statusCounts.all, expected.length);
+    assert.equal(page.items.length, 1);
+    assert.equal(pickup(page.items[0]), date);
+    const empty = await get(`pickupDate=${date}&search=nonexistent-customer`);
+    assert.equal(empty.total, 0);
+    assert.ok(Object.values(empty.statusCounts).every((count) => count === 0));
+    assert.deepEqual(empty.items, []);
+    for (const invalid of ["2025-02-31", "2026-02-29", "2026-13-01", "invalid"]) {
+      const response = await fetch(`${base}/api/loads?pickupDate=${invalid}`);
+      assert.equal(response.status, 400, invalid);
+    }
+    await get("pickupDate=2028-02-29");
+  });
+});
+
 test("SalesOps CRM strips and blocks existing TAI customers regardless of INC/LLC/SOLUTIONS suffixes", async () => {
   assert.equal(normalizeCompanyIdentity("Larkin Refractory Solutions, Inc."), "larkin refractory");
   assert.equal(normalizeCompanyIdentity("LARKIN REFRACTORY LLC"), "larkin refractory");

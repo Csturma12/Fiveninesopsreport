@@ -1,3 +1,4 @@
+import { localReturnPath, registerWorkosAuth } from "./workos-auth";
 import crypto from "node:crypto";
 import type { Express, Request, Response, NextFunction } from "express";
 import { isStaffGoogleIdentity } from "../shared/staff-domains";
@@ -5,7 +6,7 @@ import { isStaffGoogleIdentity } from "../shared/staff-domains";
 export interface StaffUser {
   email: string;
   name: string;
-  mode: "google_oauth" | "bearer_token" | "local_dev";
+  mode: "workos" | "google_oauth" | "bearer_token" | "local_dev";
 }
 
 declare global {
@@ -52,7 +53,7 @@ const PUBLIC_PATHS = new Set([
 
 export type AuthEnv = Partial<
   Record<
-    "NODE_ENV" | "APP_BASE_URL" | "AUTH_DISABLED" | "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET" | "SESSION_SECRET",
+    "NODE_ENV" | "APP_BASE_URL" | "AUTH_DISABLED" | "AUTH_PROVIDER" | "WORKOS_CLIENT_ID" | "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET" | "SESSION_SECRET",
     string | undefined
   >
 >;
@@ -93,7 +94,10 @@ export function isProductionEnv(env: AuthEnv = process.env): boolean {
 
 /** Names (never values) of required production auth env vars that are missing or blank. */
 export function missingProductionAuthEnv(env: AuthEnv = process.env): string[] {
-  return REQUIRED_PRODUCTION_AUTH_ENV.filter((name) => !env[name]?.trim());
+  const required = env.AUTH_PROVIDER === "workos"
+    ? ["WORKOS_CLIENT_ID", "APP_BASE_URL", "SESSION_SECRET"] as const
+    : REQUIRED_PRODUCTION_AUTH_ENV;
+  return required.filter((name) => !env[name]?.trim());
 }
 
 /** True when running production-like and at least one required auth secret is absent. */
@@ -115,8 +119,11 @@ export function assertProductionAuthConfig(env: AuthEnv = process.env): void {
     );
     throw new Error(`Missing required production auth env: ${missing.join(", ")}`);
   }
+  if (env.AUTH_PROVIDER === "workos" && new URL(env.APP_BASE_URL!).protocol !== "https:") {
+    throw new Error("WorkOS requires an HTTPS APP_BASE_URL in production.");
+  }
   if (env.AUTH_DISABLED === "true") {
-    console.warn("[auth] AUTH_DISABLED=true is ignored in production; Google Workspace sign-in is enforced.");
+    console.warn("[auth] AUTH_DISABLED=true is ignored in production; staff sign-in is enforced.");
   }
 }
 
@@ -142,6 +149,7 @@ function sessionSecret(): string {
 }
 
 export function isOAuthConfigured(env: AuthEnv = process.env): boolean {
+  if (env.AUTH_PROVIDER === "workos") return Boolean(env.WORKOS_CLIENT_ID?.trim() && env.APP_BASE_URL?.trim());
   return Boolean(env.GOOGLE_CLIENT_ID?.trim() && env.GOOGLE_CLIENT_SECRET?.trim());
 }
 
@@ -168,7 +176,7 @@ export function allowsLocalDevPreview(remoteAddress: string | undefined | null, 
 
 export function signSession(user: StaffUser): string {
   const payload = Buffer.from(
-    JSON.stringify({ email: user.email, name: user.name, exp: Date.now() + SESSION_TTL_MS }),
+    JSON.stringify({ email: user.email, name: user.name, mode: user.mode, exp: Date.now() + SESSION_TTL_MS }),
   ).toString("base64url");
   const sig = crypto.createHmac("sha256", sessionSecret()).update(payload).digest("base64url");
   return `${payload}.${sig}`;
@@ -185,10 +193,13 @@ export function verifySessionToken(token: string | undefined): StaffUser | null 
     const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
       email?: string;
       name?: string;
+      mode?: string;
       exp?: number;
     };
     if (!parsed.exp || parsed.exp < Date.now() || !isStaffGoogleIdentity(parsed.email)) return null;
-    return { email: parsed.email!, name: parsed.name || parsed.email!, mode: "google_oauth" };
+    const mode = parsed.mode === "workos" ? "workos" : "google_oauth";
+    if ((process.env.AUTH_PROVIDER === "workos") !== (mode === "workos")) return null;
+    return { email: parsed.email!, name: parsed.name || parsed.email!, mode };
   } catch {
     return null;
   }
@@ -252,7 +263,29 @@ function resolveAppOrigin(req: Request): string {
   return `${proto}://${req.get("host")}`;
 }
 
+function startSession(res: Response, user: StaffUser, secure: boolean): void {
+  res.cookie(COOKIE_NAME, signSession(user), {
+    path: "/", httpOnly: true, maxAge: SESSION_TTL_MS,
+    secure, partitioned: secure, sameSite: secure ? "none" : "lax",
+  });
+}
+
 export function registerAuth(app: Express): void {
+  const workosEnabled = process.env.AUTH_PROVIDER === "workos";
+  const loginPath = workosEnabled ? "/auth/workos" : "/auth/google";
+  function loginUrl(req: Request): string {
+    const returnTo = localReturnPath(req.headers.referer, resolveAppOrigin(req));
+    return loginPath + "?returnTo=" + encodeURIComponent(returnTo);
+  }
+  app.get("/auth/login", (req, res) => {
+    const returnTo = localReturnPath(req.query.returnTo, resolveAppOrigin(req));
+    res.redirect(loginPath + "?returnTo=" + encodeURIComponent(returnTo));
+  });
+  if (workosEnabled) {
+    assertProductionAuthConfig();
+    registerWorkosAuth(app, sessionSecret(), startSession);
+    app.use("/auth/google", (_req, res) => { res.redirect(loginPath); });
+  }
   // Redirect to Google Workspace OAuth
   app.get("/auth/google", (req: Request, res: Response) => {
     const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
@@ -319,16 +352,7 @@ export function registerAuth(app: Express): void {
         setStaffGmailAccessToken(user.email, tokenJson.access_token, Number(tokenJson.expires_in) || 3500);
       }
 
-      const signed = signSession({ ...user, mode: "google_oauth" });
-      const isHttps = resolveAppOrigin(req).startsWith("https://");
-      const cookieParts = [
-        `${COOKIE_NAME}=${encodeURIComponent(signed)}`,
-        "Path=/",
-        "HttpOnly",
-        `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
-        isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax",
-      ];
-      res.setHeader("Set-Cookie", cookieParts.join("; "));
+      startSession(res, { ...user, mode: "google_oauth" }, resolveAppOrigin(req).startsWith("https://"));
       res.redirect(state);
     } catch {
       res.status(500).send("OAuth callback error.");
@@ -372,7 +396,7 @@ export function registerAuth(app: Express): void {
     }
 
     const authHeader = req.headers.authorization || "";
-    if (authHeader.toLowerCase().startsWith("bearer ")) {
+    if (!workosEnabled && authHeader.toLowerCase().startsWith("bearer ")) {
       const bearerUser = await verifyGoogleBearerToken(authHeader.slice(7).trim());
       if (bearerUser) {
         req.staffUser = bearerUser;
@@ -394,7 +418,7 @@ export function registerAuth(app: Express): void {
         authenticated: false,
         oauthSignedIn: false,
         oauthEnabled: isOAuthConfigured(),
-        loginUrl: `/auth/google?returnTo=${encodeURIComponent(req.headers.referer || "/")}`,
+        loginUrl: loginUrl(req),
       });
       return;
     }
@@ -403,8 +427,8 @@ export function registerAuth(app: Express): void {
       res.status(401).json({
         ok: false,
         authenticated: false,
-        loginUrl: `/auth/google?returnTo=${encodeURIComponent(req.headers.referer || "/")}`,
-        message: "Sign in with your Primary Freight / Five Nines Google account to continue.",
+        loginUrl: loginUrl(req),
+        message: "Sign in with your approved staff account to continue.",
       });
       return;
     }
@@ -419,7 +443,7 @@ export function registerAuth(app: Express): void {
       oauthSignedIn,
       oauthEnabled: isOAuthConfigured(),
       authEnforced: isAuthEnforced(),
-      loginUrl: `/auth/google?returnTo=${encodeURIComponent(req.headers.referer || "/")}`,
+      loginUrl: loginUrl(req),
       user: req.staffUser || null,
     });
   });

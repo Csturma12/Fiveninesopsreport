@@ -20,6 +20,9 @@ import {
 } from "../server/auth";
 
 const AUTH_ENV_KEYS = [
+  "AUTH_PROVIDER",
+  "WORKOS_CLIENT_ID",
+  "WORKOS_API_KEY",
   "NODE_ENV",
   "APP_BASE_URL",
   "AUTH_DISABLED",
@@ -245,4 +248,52 @@ test("local dev on loopback without OAuth still gets the local_dev preview user"
     assert.equal(meBody.authenticated, true);
     assert.equal(meBody.authEnforced, false);
   });
+});
+
+test("WorkOS preview uses PKCE and admits only verified, permitted users", async () => {
+  setEnv({ NODE_ENV: "production", APP_BASE_URL: FLY_URL, AUTH_PROVIDER: "workos",
+    SESSION_SECRET: PROD_SECRETS.SESSION_SECRET, WORKOS_CLIENT_ID: "client_test" });
+  assert.doesNotThrow(() => assertProductionAuthConfig());
+  const realFetch = globalThis.fetch;
+  let verified = true;
+  let email = "chriss@primarycompanies.com";
+  let verifier = "";
+  globalThis.fetch = async (input, init) => {
+    if (String(input).startsWith("https://api.workos.com/user_management/authenticate")) {
+      verifier = JSON.parse(String(init?.body)).code_verifier;
+      return Response.json({ user: { email, email_verified: verified }, access_token: "test", refresh_token: "test" });
+    }
+    return realFetch(input, init);
+  };
+  try {
+    await withServer(async (base) => {
+      const fetchLocal = (path: string, cookie = "") =>
+        realFetch(base + path, { redirect: "manual", headers: { Cookie: cookie } });
+      assert.equal((await fetchLocal("/api/bootstrap")).status, 401);
+      assert.match((await (await fetchLocal("/api/me")).json()).loginUrl, /^\/auth\/workos/);
+      assert.equal((await fetchLocal("/auth/google/callback")).headers.get("location"), "/auth/workos");
+      const start = await fetchLocal("/auth/workos?returnTo=%2Floads");
+      const url = new URL(start.headers.get("location")!);
+      const flowCookie = start.headers.getSetCookie()[0].split(";")[0];
+      assert.equal(url.searchParams.get("redirect_uri"), FLY_URL + "/auth/workos/callback");
+      assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+      const callback = "/auth/workos/callback?code=test&state=";
+      assert.equal((await fetchLocal(callback + "wrong", flowCookie)).status, 400);
+      const valid = callback + url.searchParams.get("state");
+      assert.equal((await fetchLocal(valid)).status, 400);
+      verified = false;
+      assert.equal((await fetchLocal(valid, flowCookie)).status, 403);
+      verified = true;
+      email = "guest@example.org";
+      assert.equal((await fetchLocal(valid, flowCookie)).status, 403);
+      email = "chriss@primarycompanies.com";
+      const signedIn = await fetchLocal(valid, flowCookie);
+      assert.equal(signedIn.headers.get("location"), "/loads");
+      assert.equal(crypto.createHash("sha256").update(verifier).digest("base64url"), url.searchParams.get("code_challenge"));
+      const cookie = signedIn.headers.getSetCookie().find((v) => v.startsWith(COOKIE_NAME + "="))!.split(";")[0];
+      assert.equal((await (await fetchLocal("/api/bootstrap", cookie)).json()).user.mode, "workos");
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

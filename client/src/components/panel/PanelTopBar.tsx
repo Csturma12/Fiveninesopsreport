@@ -68,9 +68,9 @@ export const PanelTopBar: React.FC<PanelTopBarProps> = ({
   const staffEmail = activeUser?.email || "chriss@primarycompanies.com";
 
   const oauthHref = useMemo(() => {
-    if (typeof window === "undefined") return "/auth/google";
+    if (typeof window === "undefined") return "/auth/login";
     const returnTo = `${window.location.pathname}${window.location.search}`;
-    return `/auth/google?returnTo=${encodeURIComponent(returnTo)}`;
+    return `/auth/login?returnTo=${encodeURIComponent(returnTo)}`;
   }, [view]);
 
   const quickMatches = useMemo(() => {

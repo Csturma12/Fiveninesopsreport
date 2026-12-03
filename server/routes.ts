@@ -843,7 +843,7 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     res.json({
       ok: true,
       user,
-      oauthEnabled: Boolean(env.GOOGLE_CLIENT_ID?.trim()),
+      oauthEnabled: Boolean((env.AUTH_PROVIDER === "workos" ? env.WORKOS_CLIENT_ID : env.GOOGLE_CLIENT_ID)?.trim()),
       gatewayConfigured: isPfdGatewayConfigured(env),
       csrfToken: generateCsrfToken(user?.email, env),
     });
@@ -968,11 +968,22 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   // Server-Paged All Loads Endpoint (12,572+ Supabase rows when live, deterministic fallback offline)
   app.get("/api/loads", async (req: Request, res: Response) => {
     res.setHeader("Cache-Control", "no-store");
+    const pickupDate = req.query.pickupDate;
+    if (pickupDate) {
+      const parsed = typeof pickupDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pickupDate)
+        ? Date.parse(pickupDate)
+        : NaN;
+      if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== pickupDate) {
+        res.status(400).json({ ok: false, message: "Use a valid pickup date in YYYY-MM-DD format." });
+        return;
+      }
+    }
     const pageResult = await store.queryShipmentsPage({
       page: Number(req.query.page) || 1,
       pageSize: Number(req.query.pageSize) || 100,
       status: typeof req.query.status === "string" ? req.query.status : undefined,
       view: typeof req.query.view === "string" ? req.query.view : undefined,
+      pickupDate: typeof pickupDate === "string" ? pickupDate : undefined,
       search:
         typeof req.query.search === "string"
           ? req.query.search
