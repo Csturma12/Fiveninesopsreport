@@ -1,0 +1,87 @@
+# Claude PR review — replaces Greptile.
+# Runs on your Claude subscription (CLAUDE_CODE_OAUTH_TOKEN), so there is no per-review charge.
+#
+# When it runs:
+#   - once when a PR is opened or marked ready for review (drafts are skipped)
+#   - again whenever you add the `claude-review` label (removed automatically afterwards)
+# It does NOT run on every push, on Dependabot PRs, or on docs/lockfile-only changes.
+
+name: Claude PR Review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, labeled]
+    paths-ignore:
+      - "**/*.md"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+      - "**/yarn.lock"
+      - "**/fixtures/**"
+      - "**/*.snap"
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'claude-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the Claude token
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::CLAUDE_CODE_OAUTH_TOKEN secret is missing. Run 'claude setup-token' and add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Claude review
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: >-
+            --max-turns 20
+            --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr comment:*),Read,Grep,Glob"
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+
+            1. Read CLAUDE.md and AGENTS.md at the repo root if they exist. Their rules are the
+               owner's standing rules; a diff that breaks one is a finding.
+            2. Get the change with `gh pr diff ${{ github.event.pull_request.number }}` and the
+               description with `gh pr view ${{ github.event.pull_request.number }}`. Open the
+               changed files (and only their direct callers) when the diff alone is not enough.
+            3. Skip generated files, data feeds, large JSON dumps and lockfiles.
+
+            Report only real problems, most severe first, at most 10:
+            bugs, broken edge cases, security holes (auth, secrets, injection, IDOR),
+            data loss or silent failures, schema/migration risks, and rule violations from step 1.
+            No style nits, no praise, no restating the diff. For each finding give
+            `file:line`, what goes wrong, and the fix in one or two sentences.
+
+            Post exactly ONE comment with `gh pr comment ${{ github.event.pull_request.number }} --body-file -`
+            (pass the body on stdin with a heredoc), starting with "## Claude review".
+            If nothing survives, post "## Claude review\n\nNo blocking issues found."
+
+      - name: Clear the re-review label
+        if: always() && github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr edit ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --remove-label claude-review || true
