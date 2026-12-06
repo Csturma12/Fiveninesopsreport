@@ -194,9 +194,11 @@ test("requires a signed-in staff user, and refuses the local-dev placeholder in 
 test("a redirect with an unfinished body is cancelled so the upstream connection closes", async () => {
   let upstreamClosed!: () => void;
   const closed = new Promise<void>((resolve) => (upstreamClosed = resolve));
+  let pending: http.ServerResponse | undefined;
   await withHarness(
     {
       upstream: (_req, res) => {
+        pending = res;
         res.on("close", () => upstreamClosed());
         res.writeHead(302, { location: "/auth/google", "content-type": "text/plain" });
         res.write("partial body that never ends");
@@ -207,12 +209,18 @@ test("a redirect with an unfinished body is cancelled so the upstream connection
       const res = await fetch(`${base}/api/pfd/shipments`, { redirect: "manual" });
       assert.equal(res.status, 502);
       await res.text();
-      const timedOut = Symbol("timeout");
-      const outcome = await Promise.race([
-        closed.then(() => "closed"),
-        new Promise((r) => setTimeout(() => r(timedOut), 2000)),
-      ]);
-      assert.equal(outcome, "closed", "upstream response should close promptly after the gateway answers 502");
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const outcome = await Promise.race([
+          closed.then(() => "closed"),
+          new Promise((r) => (timer = setTimeout(() => r("timeout"), 2000))),
+        ]);
+        assert.equal(outcome, "closed", "upstream response should close promptly after the gateway answers 502");
+      } finally {
+        clearTimeout(timer);
+        // On a regression the upstream response is still open; destroy it so cleanup cannot hang.
+        pending?.destroy();
+      }
     },
   );
 });
