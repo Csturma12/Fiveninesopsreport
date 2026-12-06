@@ -191,6 +191,32 @@ test("requires a signed-in staff user, and refuses the local-dev placeholder in 
   }
 });
 
+test("a redirect with an unfinished body is cancelled so the upstream connection closes", async () => {
+  let upstreamClosed!: () => void;
+  const closed = new Promise<void>((resolve) => (upstreamClosed = resolve));
+  await withHarness(
+    {
+      upstream: (_req, res) => {
+        res.on("close", () => upstreamClosed());
+        res.writeHead(302, { location: "/auth/google", "content-type": "text/plain" });
+        res.write("partial body that never ends");
+        // deliberately never call res.end()
+      },
+    },
+    async ({ base }) => {
+      const res = await fetch(`${base}/api/pfd/shipments`, { redirect: "manual" });
+      assert.equal(res.status, 502);
+      await res.text();
+      const timedOut = Symbol("timeout");
+      const outcome = await Promise.race([
+        closed.then(() => "closed"),
+        new Promise((r) => setTimeout(() => r(timedOut), 2000)),
+      ]);
+      assert.equal(outcome, "closed", "upstream response should close promptly after the gateway answers 502");
+    },
+  );
+});
+
 test("upstream redirects become 502 instead of bouncing the browser to the dashboard sign-in", async () => {
   await withHarness(
     {
