@@ -68,8 +68,10 @@ async function startServer() {
   });
 
   // Hydrate Supabase & Realtime in background on startup, and start poller if enabled
-  store.initSupabaseSyncAndRealtime().catch(() => {});
-  startTaiWritebackPollerIfEnabled();
+  if (process.env.OPS_AMPLIFY_PREVIEW !== "true") {
+    store.initSupabaseSyncAndRealtime().catch(() => {});
+    startTaiWritebackPollerIfEnabled();
+  }
 
   const isProd = process.env.NODE_ENV === "production";
   if (!isProd) {

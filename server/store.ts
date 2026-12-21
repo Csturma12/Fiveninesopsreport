@@ -1,3 +1,4 @@
+import { previewActive, previewTransit, previewUncovered, readPreview } from "./preview-reader";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
 import {
@@ -2226,6 +2227,20 @@ class OpsStore {
    * Server-paged All Loads query supporting all 12,572 Supabase `shipments` when live,
    * or deterministic in-memory pagination when offline / in unit tests.
    */
+  private previewPending?: Promise<void>;
+  private previewUntil = 0;
+
+  private async refreshPreview(force = false) {
+    if (!force && Date.now() < this.previewUntil) return;
+    this.previewPending ??= readPreview(row => mapSupabaseShipmentRow(row, undefined, []))
+      .then(snapshot => {
+        Object.assign(this, snapshot, { supabaseConnected: true, crucialEmails: [], crmLeads: [] });
+        this.previewUntil = Date.now() + 60000;
+      })
+      .finally(() => { this.previewPending = undefined; });
+    await this.previewPending;
+  }
+
   async queryShipmentsPage(params: ShipmentsPageQuery = {}) {
     const page = Math.max(1, Math.floor(Number(params.page) || 1));
     const pageSize = Math.max(1, Math.min(250, Math.floor(Number(params.pageSize) || 100)));
@@ -2237,7 +2252,9 @@ class OpsStore {
     const sortAsc = String(params.sortDir || "desc").toLowerCase() === "asc";
     const pickupDate = params.pickupDate?.trim();
 
-    const sb = this.getSupabase();
+    const preview = process.env.OPS_AMPLIFY_PREVIEW === "true";
+    if (preview) await this.refreshPreview();
+    const sb = preview ? null : this.getSupabase();
     if (sb && this.supabaseConnected) {
       const stopDateIds = pickupDate ? this.shipments
         .filter((s) => (s.shipDateIso || s.stops[0]?.readyDate) === pickupDate)
@@ -2386,11 +2403,17 @@ class OpsStore {
       }
     }
 
-    // In-memory pagination (offline / unit tests)
+    // The restricted reader provides a complete directory, including archived loads.
+    const needsTruck = (s: OpsShipment) => preview ? previewUncovered(s) : s.stage === "Needs truck";
+    const transit = (s: OpsShipment) => preview ? previewTransit(s) : s.stage === "In transit";
+    const active = (s: OpsShipment) => preview ? previewActive(s) : s.stage !== "Delivered" && s.stage !== "Cancelled";
+    const assigned = (s: OpsShipment) => preview ? (s.rawStatus === "Dispatched" || (s.rawStatus === "Committed" && !!s.carrier.trim())) : s.stage === "Assigned";
+    const cancelled = (s: OpsShipment) => preview ? s.rawStatus === "Cancelled" : s.stage === "Cancelled";
+    const delivered = (s: OpsShipment) => preview ? s.rawStatus === "Delivered" : s.stage === "Delivered";
     const allRows = this.shipments.filter((s) => {
       if (this.deletedShipmentIds.has(s.id) || isHiddenCustomer(s.customer)) return false;
       if (pickupDate && (s.shipDateIso || s.stops[0]?.readyDate) !== pickupDate) return false;
-      if (view === "active" && (s.stage === "Delivered" || s.stage === "Cancelled")) return false;
+      if (view === "active" && !active(s)) return false;
       if (search) {
         const ql = search.toLowerCase();
         const hay = `${s.id} ${s.customer} ${s.carrier} ${s.po} ${s.bol} ${s.pro} ${s.origin} ${s.dest} ${s.containerNumber || ""}`.toLowerCase();
@@ -2400,39 +2423,39 @@ class OpsStore {
     });
     const statusCounts: Record<string, number> = {
       all: allRows.length,
-      active: allRows.filter((s) => s.stage !== "Delivered" && s.stage !== "Cancelled").length,
-      "Needs Truck": allRows.filter((s) => s.stage === "Needs truck").length,
-      "Needs truck": allRows.filter((s) => s.stage === "Needs truck").length,
+      active: allRows.filter(active).length,
+      "Needs Truck": allRows.filter(needsTruck).length,
+      "Needs truck": allRows.filter(needsTruck).length,
       "Committed (Covered)": allRows.filter(
         (s) => /committed/i.test(s.rawStatus) && Boolean(s.carrier.trim()),
       ).length,
       Committed: allRows.filter((s) => /committed/i.test(s.rawStatus)).length,
-      Assigned: allRows.filter((s) => s.stage === "Assigned").length,
+      Assigned: allRows.filter(assigned).length,
       Dispatched: allRows.filter((s) => /dispatched/i.test(s.rawStatus)).length,
-      "In Transit": allRows.filter((s) => s.stage === "In transit").length,
-      "In transit": allRows.filter((s) => s.stage === "In transit").length,
-      Delivered: allRows.filter((s) => s.stage === "Delivered").length,
-      Cancelled: allRows.filter((s) => s.stage === "Cancelled").length,
+      "In Transit": allRows.filter(transit).length,
+      "In transit": allRows.filter(transit).length,
+      Delivered: allRows.filter(delivered).length,
+      Cancelled: allRows.filter(cancelled).length,
     };
 
     const filtered = allRows.filter((s) => {
       if (statusLower && statusLower !== "all") {
         if (statusLower === "needs truck" || statusLower === "needs_truck" || statusLower === "uncovered") {
-          if (s.stage !== "Needs truck") return false;
+          if (!needsTruck(s)) return false;
         } else if (statusLower === "committed (covered)" || statusLower === "covered") {
           if (!(/committed/i.test(s.rawStatus) && Boolean(s.carrier.trim()))) return false;
         } else if (statusLower === "assigned") {
-          if (s.stage !== "Assigned") return false;
+          if (!assigned(s)) return false;
         } else if (statusLower === "committed") {
           if (!/committed/i.test(s.rawStatus)) return false;
         } else if (statusLower === "dispatched") {
           if (!/dispatched/i.test(s.rawStatus)) return false;
         } else if (statusLower === "in transit" || statusLower === "in_transit") {
-          if (s.stage !== "In transit") return false;
+          if (!transit(s)) return false;
         } else if (statusLower === "delivered" || statusLower === "complete") {
-          if (s.stage !== "Delivered") return false;
+          if (!delivered(s)) return false;
         } else if (statusLower === "cancelled" || statusLower === "canceled") {
-          if (s.stage !== "Cancelled") return false;
+          if (!cancelled(s)) return false;
         } else if (statusLower === "quote") {
           if (!/quote/i.test(s.rawStatus)) return false;
         }
@@ -2461,7 +2484,7 @@ class OpsStore {
       items,
       rows: items,
       total,
-      source: "snapshot",
+      source: preview ? "mirror" : "snapshot",
       page,
       pageSize,
       statusCounts,
@@ -2696,23 +2719,28 @@ class OpsStore {
     user?: BootstrapPayload["user"],
     options: { forceRefresh?: boolean } = {},
   ): Promise<BootstrapPayload> {
-    if (options.forceRefresh && this.isSupabaseConfigured) {
+    const preview = process.env.OPS_AMPLIFY_PREVIEW === "true";
+    if (preview) {
+      await this.refreshPreview(options.forceRefresh);
+    } else if (options.forceRefresh && this.isSupabaseConfigured) {
       await this.refreshFromSupabase();
     } else {
       await this.initSupabaseSyncAndRealtime();
     }
 
-    this.shipments = this.shipments.filter(
-      (s) => !this.deletedShipmentIds.has(s.id) && !isHiddenCustomer(s.customer),
-    );
-    this.customers = this.customers.filter((c) => !isHiddenCustomer(c.name));
-    this.rebuildMergedInbox();
-    this.correlateContainerEventsAndNotes();
-    this.filterCrmLeadsAgainstCustomers();
-    if (!this.supabaseConnected) {
-      this.recomputeOfflineCounts();
+    if (!preview) {
+      this.shipments = this.shipments.filter(
+        (s) => !this.deletedShipmentIds.has(s.id) && !isHiddenCustomer(s.customer),
+      );
+      this.customers = this.customers.filter((c) => !isHiddenCustomer(c.name));
+      this.rebuildMergedInbox();
+      this.correlateContainerEventsAndNotes();
+      this.filterCrmLeadsAgainstCustomers();
+      if (!this.supabaseConnected) {
+        this.recomputeOfflineCounts();
+      }
     }
-
+    let archived = 0;
     const poller = pollerConfigStatus();
     return {
       mode: {
@@ -2729,7 +2757,7 @@ class OpsStore {
       counts: this.liveCounts,
       user: user ?? null,
       kpis: this.kpis,
-      shipments: this.shipments,
+      shipments: preview ? this.shipments.filter(s => previewActive(s) || archived++ < 400) : this.shipments,
       crucialEmails: this.crucialEmails,
       facilities: this.facilities,
       carriers: this.carriers,
