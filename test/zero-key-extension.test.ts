@@ -144,7 +144,7 @@ test("manifest.json is valid MV3, keyless, and uses minimal scoped permissions",
   assert.ok(Array.isArray(permissions));
   assert.deepEqual(
     [...permissions].sort(),
-    ["activeTab", "scripting", "sidePanel", "storage", "tabs"],
+    ["scripting", "sidePanel", "storage", "tabs"],
   );
 
   const hostPermissions = manifest.host_permissions as string[];
@@ -339,6 +339,7 @@ function createSidepanelHarness(options: SidepanelHarnessOptions = {}) {
     Boolean,
     Error,
     JSON,
+    TextEncoder,
     encodeURIComponent,
     window: {
       location: {
@@ -1336,4 +1337,229 @@ test("openGmailThread navigates existing or new Gmail tab and enforces strict ht
 
   assert.equal(updatedTabs.length, 1, "rejected URLs must never update tabs");
   assert.equal(createdTabs.length, 1, "rejected URLs must never create tabs");
+});
+
+test("capture.js sanitizeReplyHtml blocks obfuscated XSS, failed ingest does not lock signature, and sidepanel.js handles circular/UTF-8 storage values", async () => {
+  const captureSource = fs.readFileSync(path.join(EXT_DIR, "capture.js"), "utf8");
+  const backgroundSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+
+  // 1. Expose sanitizeReplyHtml with a minimal DOMParser mock
+  const makeEl = (tag: string, attrs: Array<{ name: string; value: string }>) => {
+    const attrList = [...attrs];
+    return {
+      tagName: tag.toUpperCase(),
+      removed: false,
+      get attributes() {
+        return attrList;
+      },
+      remove() {
+        this.removed = true;
+      },
+      removeAttribute(name: string) {
+        const idx = attrList.findIndex((a) => a.name === name);
+        if (idx >= 0) attrList.splice(idx, 1);
+      },
+    };
+  };
+
+  let lastParsedEls: ReturnType<typeof makeEl>[] = [];
+  let lastBlockedEls: ReturnType<typeof makeEl>[] = [];
+
+  class MockDOMParser {
+    parseFromString(html: string) {
+      const blocked: ReturnType<typeof makeEl>[] = [];
+      const kept: ReturnType<typeof makeEl>[] = [];
+      const tagRe = /<([a-z0-9]+)([^>]*)>/gi;
+      for (const m of html.matchAll(tagRe)) {
+        const tag = m[1].toLowerCase();
+        const attrText = m[2] || "";
+        const attrs: Array<{ name: string; value: string }> = [];
+        for (const am of attrText.matchAll(/([a-z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+          attrs.push({ name: am[1], value: am[2] ?? am[3] ?? am[4] ?? "" });
+        }
+        const el = makeEl(tag, attrs);
+        if (["script", "iframe", "object", "embed", "link", "meta", "style", "form", "svg", "base", "math", "template", "noscript"].includes(tag)) {
+          blocked.push(el);
+        } else {
+          kept.push(el);
+        }
+      }
+      lastBlockedEls = blocked;
+      lastParsedEls = kept;
+      return {
+        body: {
+          querySelectorAll: () => kept,
+          get innerHTML() {
+            return kept
+              .filter((e) => !e.removed)
+              .map((e) => `<${e.tagName.toLowerCase()}${e.attributes.map((a) => ` ${a.name}="${a.value}"`).join("")}>`)
+              .join("");
+          },
+        },
+        querySelectorAll: () => blocked,
+      };
+    }
+  }
+
+  // Extract pure helper checks by evaluating capture.js with DOMParser + failing sendMessage
+  let sendCount = 0;
+  let shouldFail = true;
+  let captureListener: ((msg: Record<string, unknown>, sender: unknown, sendResponse: (r: unknown) => void) => boolean) | null = null;
+  const scheduled: Array<() => void> = [];
+  const row = {
+    isConnected: true,
+    hidden: false,
+    classList: { contains: () => false },
+    getAttribute: (name: string) => (name === "data-legacy-thread-id" ? "1933f9a001122334" : null),
+    querySelector: (sel: string) => {
+      if (sel.includes("span[email]")) return { innerText: "Ops", getAttribute: (a: string) => (a === "email" ? "ops@example.com" : "Ops") };
+      if (sel.includes(".bog")) return { innerText: "Test load" };
+      if (sel === ".y2") return { innerText: " - Body text A" };
+      if (sel.includes(".xW")) return { innerText: "10:00 AM", getAttribute: (a: string) => (a === "title" ? "10:00 AM" : null) };
+      return null;
+    },
+  };
+
+  const captureContext = vm.createContext({
+    URL,
+    Date,
+    Promise,
+    Set,
+    String,
+    Number,
+    Math,
+    Boolean,
+    DOMParser: MockDOMParser,
+    setTimeout: (fn: () => void) => {
+      scheduled.push(fn);
+      return 1;
+    },
+    decodeURIComponent,
+    encodeURIComponent,
+    window: {
+      location: {
+        href: "https://mail.google.com/mail/u/0/#label/freight",
+        origin: "https://mail.google.com",
+        pathname: "/mail/u/0/",
+        hash: "#label/freight",
+      },
+      addEventListener() {},
+    },
+    document: {
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === "tr.zA" ? [row] : []),
+    },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn: typeof captureListener) => { captureListener = fn; } },
+        sendMessage: () => {
+          sendCount += 1;
+          return Promise.resolve(shouldFail ? { ok: false, ingestOk: false, status: 500 } : { ok: true, ingested: 1 });
+        },
+      },
+    },
+  });
+
+  const instrumentedCapture = captureSource.replace(
+    "  scheduleDebouncedInboxSync(350);\n})();",
+    "  globalThis.__sanitizeReplyHtml = sanitizeReplyHtml;\n  globalThis.__sendAutoSyncIfChanged = sendAutoSyncIfChanged;\n  globalThis.__sanitizeDownloadUrl = sanitizeDownloadUrl;\n  scheduleDebouncedInboxSync(350);\n})();",
+  );
+  vm.runInContext(instrumentedCapture, captureContext);
+
+  const sanitizeReplyHtml = captureContext.__sanitizeReplyHtml as (h: string) => string;
+  const sanitized = sanitizeReplyHtml(
+    '<a href="java\tscript:alert(1)">bad1</a>' +
+      '<a href="data:text/html,<script>alert(1)</script>">bad2</a>' +
+      '<a href="https://example.com" xlink:href="javascript:alert(1)" style="color:red">ok</a>' +
+      '<svg onload="alert(1)"></svg>' +
+      '<base href="https://evil.example">' +
+      '<math><mtext>x</mtext></math>' +
+      '<img src="vbscript:msgbox(1)" srcset="https://evil.example/x.png">',
+  );
+  assert.ok(lastBlockedEls.length >= 3, "expected svg, base, and math elements to be removed");
+  assert.ok(!/javascript:|java\tscript:|data:|vbscript:|xlink:href|srcset|style=|<svg|<base|<math/i.test(sanitized), sanitized);
+  assert.match(sanitized, /href="https:\/\/example\.com"/);
+  assert.ok(lastParsedEls.length > 0);
+
+  const sanitizeDownloadUrl = captureContext.__sanitizeDownloadUrl as (u: string) => string;
+  assert.equal(sanitizeDownloadUrl("data:text/html,<script>alert(1)</script>"), "");
+  assert.equal(sanitizeDownloadUrl("blob:https://mail.google.com/abc"), "");
+  assert.equal(sanitizeDownloadUrl("http://mail.google.com/file.pdf"), "");
+  assert.equal(sanitizeDownloadUrl("https://mail.google.com/mail/u/0?attid=0.1"), "https://mail.google.com/mail/u/0?attid=0.1");
+
+  // 2. Failed auto-sync must NOT lock lastSyncedSignature; next trigger retries
+  const sendAutoSyncIfChanged = captureContext.__sendAutoSyncIfChanged as (force: boolean) => unknown[];
+  sendAutoSyncIfChanged(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sendCount, 1);
+
+  shouldFail = false;
+  sendAutoSyncIfChanged(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sendCount, 2, "failed ingest must not lock signature");
+
+  sendAutoSyncIfChanged(false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sendCount, 2, "successful ingest should lock signature");
+
+  // 3. background.js + sidepanel.js propagate ingest failure accurately
+  let bgListener: ((msg: Record<string, unknown>, sender: unknown, sendResponse: (r: unknown) => void) => boolean) | null = null;
+  const bgContext = vm.createContext({
+    Promise,
+    URL,
+    JSON,
+    encodeURIComponent,
+    fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+    chrome: {
+      sidePanel: { setPanelBehavior: () => Promise.resolve() },
+      tabs: {
+        query: () => Promise.resolve([{ id: 7, url: "https://mail.google.com/mail/u/0/#inbox" }]),
+        sendMessage: (_id: number, msg: Record<string, unknown>) =>
+          new Promise((resolve) => captureListener!(msg, {}, resolve)),
+      },
+      scripting: { executeScript: () => Promise.resolve() },
+      runtime: { onMessage: { addListener: (fn: typeof bgListener) => { bgListener = fn; } } },
+    },
+  });
+  vm.runInContext(backgroundSource, bgContext);
+  const sidepanelHarness = createSidepanelHarness({
+    onRuntimeMessage: (msg) => new Promise((resolve) => bgListener!(msg, {}, resolve)),
+  });
+  const [failedInboxRes] = await sidepanelHarness.dispatchPanelPostMessage({
+    type: "PF_EXT_BRIDGE",
+    action: "captureInbox",
+    requestId: "req-fail-503",
+  });
+  assert.equal(failedInboxRes.payload.ok, false);
+  assert.equal(failedInboxRes.payload.ingestOk, false);
+  assert.equal(failedInboxRes.payload.status, 503);
+
+  // 4. sidepanel.js handleStorageSet rejects circular values and measures UTF-8 byte length
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  const [circRes] = await sidepanelHarness.dispatchPanelPostMessage({
+    type: "PF_EXT_BRIDGE",
+    action: "storageSet",
+    requestId: "req-circular",
+    key: "pf_ap_TaskConfig",
+    value: circular,
+  });
+  assert.equal(circRes.payload.ok, false);
+  assert.equal(circRes.payload.error, "invalid_storage_value");
+
+  // 5000 4-byte emoji chars -> .length === 10000 (<16384), UTF-8 bytes === 20000 (>16384)
+  const [utf8Res] = await sidepanelHarness.dispatchPanelPostMessage({
+    type: "PF_EXT_BRIDGE",
+    action: "storageSet",
+    requestId: "req-utf8-large",
+    key: "pf_ap_FilterQuery",
+    value: "🚚".repeat(5000),
+  });
+  assert.equal(utf8Res.payload.ok, false);
+  assert.equal(utf8Res.payload.error, "storage_value_too_large");
+
+  // sidepanel.html no longer requests unused clipboard-read
+  const sidepanelHtml = fs.readFileSync(path.join(EXT_DIR, "sidepanel.html"), "utf8");
+  assert.ok(!sidepanelHtml.includes("clipboard-read"));
+  assert.match(sidepanelHtml, /allow="clipboard-write"/);
 });

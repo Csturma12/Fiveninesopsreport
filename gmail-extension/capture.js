@@ -75,10 +75,15 @@
     return { mimeType, fileName, downloadUrl };
   }
 
+  const MAX_INLINE_IMAGE_BYTES = 128 * 1024;
+  const BLOCKED_DATA_MIME_RE =
+    /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript|text\/xml|application\/xml)\b/i;
+
   function sanitizeDownloadUrl(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl.trim()) return "";
     const trimmed = rawUrl.trim();
-    if (trimmed.startsWith("data:") || trimmed.startsWith("blob:")) return trimmed;
+    const cleaned = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, "");
+    if (/^(?:data|blob|javascript|vbscript):/i.test(cleaned)) return "";
     try {
       const parsed = new URL(trimmed, window.location.origin);
       if (
@@ -91,6 +96,17 @@
       return "";
     }
     return "";
+  }
+
+  function isTrackingPixel(node) {
+    if (!node || String(node.tagName || "").toUpperCase() !== "IMG") return false;
+    const nw = Number(node.naturalWidth);
+    const nh = Number(node.naturalHeight);
+    if (nw > 0 && nh > 0 && nw <= 2 && nh <= 2) return true;
+    const aw = Number.parseInt(node.getAttribute?.("width") || "", 10);
+    const ah = Number.parseInt(node.getAttribute?.("height") || "", 10);
+    if (aw > 0 && ah > 0 && aw <= 2 && ah <= 2) return true;
+    return false;
   }
 
   function parseSizeBytes(sizeText, base64) {
@@ -118,18 +134,25 @@
     const addAttachment = (entry) => {
       const fileName = String(entry.fileName || "").trim();
       const downloadUrl = sanitizeDownloadUrl(entry.downloadUrl || "");
-      const dataInfo = parseDataUrl(entry.dataUrl || (downloadUrl.startsWith("data:") ? downloadUrl : ""));
+      const dataInfo = parseDataUrl(entry.dataUrl || "");
+      if (dataInfo && BLOCKED_DATA_MIME_RE.test(dataInfo.mimeType || "")) return;
       if (!fileName && !dataInfo && !downloadUrl) return;
 
       const resolvedMime = inferMimeType(fileName, dataInfo?.mimeType || entry.mimeType);
+      const isInline = Boolean(entry.isInline);
+      const isInlineImage = isInline && resolvedMime.toLowerCase().startsWith("image/");
+      const sizeBytes = parseSizeBytes(entry.sizeText, dataInfo?.base64);
+      if (isInlineImage && typeof sizeBytes === "number" && sizeBytes > MAX_INLINE_IMAGE_BYTES) {
+        return;
+      }
+
       const resolvedName =
         fileName || `inline-attachment-${attachments.length + 1}.${extensionForMime(resolvedMime)}`;
       const dedupeKey = dataInfo?.dataUrl || downloadUrl || `${resolvedName}::${resolvedMime}`;
       if (seen.has(dedupeKey)) return;
       seen.add(dedupeKey);
 
-      const sizeBytes = parseSizeBytes(entry.sizeText, dataInfo?.base64);
-      attachments.push({
+      const attachment = {
         id: `att-${attachments.length + 1}`,
         filename: resolvedName,
         name: resolvedName,
@@ -137,12 +160,14 @@
         mimeType: resolvedMime,
         sizeText: entry.sizeText ? String(entry.sizeText).trim() : undefined,
         sizeBytes,
-        downloadUrl: downloadUrl && !downloadUrl.startsWith("data:") ? downloadUrl : undefined,
-        dataUrl: dataInfo?.dataUrl || undefined,
+        downloadUrl: downloadUrl || undefined,
         dataBase64: dataInfo?.base64 || undefined,
-        base64: dataInfo?.base64 || undefined,
-        isInline: Boolean(entry.isInline),
-      });
+        isInline,
+      };
+      if (!isInlineImage && dataInfo?.base64) {
+        attachment.base64 = dataInfo.base64;
+      }
+      attachments.push(attachment);
     };
 
     const downloadAttrNodes = [...main.querySelectorAll("[download_url]")];
@@ -193,6 +218,7 @@
     ];
     for (const node of inlineDataNodes) {
       if (node.closest?.('[contenteditable="true"]')) continue;
+      if (isTrackingPixel(node)) continue;
       const rawData = node.getAttribute?.("src") || node.getAttribute?.("href") || "";
       if (!rawData.startsWith("data:")) continue;
       const label =
@@ -318,7 +344,9 @@
     const subjectEl = main.querySelector("h2.hP, [data-thread-perm-id] h2, h2[data-legacy-thread-id]");
     const subject = readText(subjectEl);
 
-    const senderNodes = [...main.querySelectorAll('span[email], [data-hovercard-id*="@"]')].filter(isVisible);
+    const senderNodes = [...main.querySelectorAll('span[email], [data-hovercard-id*="@"]')].filter(
+      (el) => isVisible(el) && !el.closest?.('[contenteditable="true"]'),
+    );
     const lastSender = senderNodes[senderNodes.length - 1];
     const sender = (
       lastSender?.getAttribute("email") ||
@@ -328,7 +356,7 @@
     const senderName = (lastSender?.getAttribute("name") || readText(lastSender) || "").trim();
 
     const timeNodes = [...main.querySelectorAll("span.g3[title], span.g3, time[datetime], .gH span[title]")].filter(
-      isVisible,
+      (el) => isVisible(el) && !el.closest?.('[contenteditable="true"]'),
     );
     const lastTime = timeNodes[timeNodes.length - 1];
     const timestamp = (
@@ -340,7 +368,9 @@
 
     const msgNodes = [...main.querySelectorAll("[data-legacy-message-id], [data-message-id]")];
     const lastMsg = msgNodes[msgNodes.length - 1];
-    const hashMatch = String(window.location?.hash || "").match(/\/([A-Za-z0-9_-]{8,})$/);
+    const rawHash = String(window.location?.hash || "");
+    const isNonThreadHash = /^#(?:label|category|settings|create-filter)\//i.test(rawHash);
+    const hashMatch = isNonThreadHash ? null : rawHash.match(/\/([A-Za-z0-9_-]{8,})$/);
     const legacyThreadId = (
       subjectEl?.getAttribute?.("data-legacy-thread-id") ||
       main.querySelector?.("[data-legacy-thread-id]")?.getAttribute?.("data-legacy-thread-id") ||
@@ -389,7 +419,10 @@
     }
 
     const basePrefix = buildGmailBasePrefix();
-    const hashHexMatch = String(window.location?.hash || "").match(/\/([0-9a-f]{15,16})$/i);
+    const rawHash = String(window.location?.hash || "");
+    const hashHexMatch = /^#(?:label|category|settings|create-filter)\//i.test(rawHash)
+      ? null
+      : rawHash.match(/\/([0-9a-f]{15,16})$/i);
     const legacyHexId =
       extractHexThreadId(open.threadId) ||
       extractHexThreadId(open.messageId) ||
@@ -451,9 +484,22 @@
   let lastSyncedAt = 0;
   let pendingSyncTimer = null;
 
+  function hashText(str) {
+    const s = String(str || "");
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
   function computeInboxSignature(items) {
     return items
-      .map((it) => `${it.threadId || it.subject}:${it.unread ? 1 : 0}:${(it.bodyText || "").length}`)
+      .map(
+        (it) =>
+          `${it.threadId || ""}:${it.subject || ""}:${it.sender || ""}:${it.receivedAt || ""}:${it.unread ? 1 : 0}:${Array.isArray(it.attachments) ? it.attachments.length : 0}:${hashText(it.bodyText || "")}`,
+      )
       .join("|");
   }
 
@@ -463,12 +509,17 @@
     if (items.length === 0) return items;
     const signature = computeInboxSignature(items);
     if (!force && signature === lastSyncedSignature) return items;
-    lastSyncedSignature = signature;
     lastSyncedAt = Date.now();
     try {
       const maybePromise = chrome.runtime.sendMessage({ type: "PF_AUTO_SYNC_INBOX", items });
-      if (maybePromise && typeof maybePromise.catch === "function") {
-        maybePromise.catch(() => {});
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise
+          .then((res) => {
+            if (res && res.ok === true && res.ingestOk !== false) {
+              lastSyncedSignature = signature;
+            }
+          })
+          .catch(() => {});
       }
     } catch {
       // Ignore invalidated extension runtime errors during reload
@@ -497,17 +548,45 @@
       .replace(/'/g, "&#39;");
   }
 
+  const BLOCKED_REPLY_ATTRS = new Set([
+    "xlink:href",
+    "formaction",
+    "action",
+    "srcdoc",
+    "data",
+    "poster",
+    "srcset",
+    "background",
+    "style",
+  ]);
+
+  function isSafeReplyUrl(rawValue) {
+    const cleaned = String(rawValue || "").replace(/[\u0000-\u001f\u007f\s]+/g, "");
+    if (!cleaned) return false;
+    try {
+      const parsed = new URL(cleaned);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:";
+    } catch {
+      return false;
+    }
+  }
+
   function sanitizeReplyHtml(rawHtml) {
     if (typeof DOMParser === "function") {
       const doc = new DOMParser().parseFromString(String(rawHtml || ""), "text/html");
-      const blocked = doc.querySelectorAll("script, iframe, object, embed, link, meta, style, form");
+      const blocked = doc.querySelectorAll(
+        "script, iframe, object, embed, link, meta, style, form, svg, base, math, template, noscript",
+      );
       for (const node of blocked) node.remove();
       const all = doc.body.querySelectorAll("*");
       for (const el of all) {
         for (const attr of [...el.attributes]) {
           const name = attr.name.toLowerCase();
-          const val = attr.value.trim().toLowerCase();
-          if (name.startsWith("on") || ((name === "href" || name === "src") && val.startsWith("javascript:"))) {
+          if (name.startsWith("on") || BLOCKED_REPLY_ATTRS.has(name) || name.endsWith(":href")) {
+            el.removeAttribute(attr.name);
+            continue;
+          }
+          if ((name === "href" || name === "src") && !isSafeReplyUrl(attr.value)) {
             el.removeAttribute(attr.name);
           }
         }
@@ -518,7 +597,11 @@
   }
 
   function findComposeTextbox() {
-    const editors = [...document.querySelectorAll('[role="textbox"][contenteditable="true"]')].filter(isVisible);
+    const main = findMainThreadContainer();
+    let editors = [...main.querySelectorAll('[role="textbox"][contenteditable="true"]')].filter(isVisible);
+    if (editors.length === 0 && main !== document) {
+      editors = [...document.querySelectorAll('[role="textbox"][contenteditable="true"]')].filter(isVisible);
+    }
     if (editors.length === 0) return null;
     const bodyEditor = editors.find((el) => {
       const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("g_editable") || ""}`.toLowerCase();
@@ -528,9 +611,15 @@
   }
 
   function findReplyTriggerButton() {
-    const candidates = [
-      ...document.querySelectorAll('[role="button"], button, [role="link"]'),
+    const main = findMainThreadContainer();
+    let candidates = [
+      ...main.querySelectorAll('[role="button"], button, [role="link"]'),
     ].filter(isVisible);
+    if (candidates.length === 0 && main !== document) {
+      candidates = [
+        ...document.querySelectorAll('[role="button"], button, [role="link"]'),
+      ].filter(isVisible);
+    }
 
     const exactReply = candidates.find((el) => {
       const aria = (el.getAttribute("aria-label") || "").trim();
@@ -547,7 +636,7 @@
     return (
       candidates.find((el) => {
         const combined = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("data-tooltip") || ""} ${readText(el)}`;
-        return /\breply\b/i.test(combined);
+        return /\breply\b/i.test(combined) && !/\breply\s+to\s+all\b/i.test(combined);
       }) || null
     );
   }
@@ -613,7 +702,11 @@
     dispatchEditorEvents(editor);
 
     if (subject) {
-      const subjectInput = [...document.querySelectorAll('input[name="subjectbox"]')].find(isVisible);
+      const main = findMainThreadContainer();
+      let subjectInput = [...main.querySelectorAll('input[name="subjectbox"]')].find(isVisible);
+      if (!subjectInput && main !== document) {
+        subjectInput = [...document.querySelectorAll('input[name="subjectbox"]')].find(isVisible);
+      }
       if (subjectInput && !String(subjectInput.value || "").trim()) {
         subjectInput.value = subject;
         dispatchEditorEvents(subjectInput);

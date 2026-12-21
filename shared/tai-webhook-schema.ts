@@ -309,15 +309,25 @@ export interface TaiInvoiceWebhookPayload {
  */
 export function mapTaiStatusToStage(rawStatus?: string, carrierName?: string): ShipmentStage {
   const raw = String(rawStatus ?? "").trim();
+  if (!raw) return "Needs truck";
   if (/cancel/i.test(raw)) return "Cancelled";
-  if (/in\s*transit|picked|loaded|out\s*for\s*delivery|at\s*delivery|en\s*route/i.test(raw)) {
+  if (/\b(?:unassigned|undispatched|uncovered)\b/i.test(raw)) return "Needs truck";
+  if (/\b(?:in\s*transit|out\s*for\s*delivery|at\s*delivery|en\s*route)\b/i.test(raw) && !/\bnot\s+in\s*transit\b/i.test(raw)) {
     return "In transit";
   }
-  if (/deliver|complete|invoiced|billed/i.test(raw)) return "Delivered";
+  if (/\b(?:picked|loaded)\b/i.test(raw) && !/\b(?:not\s+picked(?:\s*up)?|unloaded|not\s+loaded)\b/i.test(raw)) {
+    return "In transit";
+  }
+  if (/\b(?:deliver|complete|invoiced|billed)/i.test(raw) && !/\b(?:undelivered|not\s+delivered|incomplete)\b/i.test(raw)) {
+    return "Delivered";
+  }
   const hasCarrier = Boolean(carrierName && String(carrierName).trim());
   if (
-    /dispatched|covered|assigned/i.test(raw) ||
-    (hasCarrier && /committed|booked|ready|open|pending/i.test(raw || "Committed"))
+    /\b(?:dispatched|covered|assigned)\b/i.test(raw) ||
+    (hasCarrier &&
+      /\b(?:committed|booked|ready|open|pending|undelivered|not\s+delivered|incomplete|not\s+picked(?:\s*up)?|unloaded|not\s+loaded)\b/i.test(
+        raw,
+      ))
   ) {
     return "Assigned";
   }
@@ -327,11 +337,16 @@ export function mapTaiStatusToStage(rawStatus?: string, carrierName?: string): S
 const SENT_TAI_STATUSES = new Set([
   "sent",
   "dispatched",
+  "picked up",
+  "loaded",
   "in transit",
   "out for delivery",
+  "at delivery",
   "delivered",
   "complete",
   "completed",
+  "invoiced",
+  "billed",
 ]);
 
 /**
@@ -360,7 +375,7 @@ export function deriveRateconStatus(row: Record<string, unknown> | null | undefi
   }
 
   const collapsed = String(row.status ?? row.rawStatus ?? "").trim().toLowerCase();
-  if (collapsed === "dispatched" || collapsed === "in transit" || collapsed === "delivered" || collapsed === "complete") {
+  if (SENT_TAI_STATUSES.has(collapsed)) {
     return "Sent";
   }
   return "Not Sent";
@@ -369,7 +384,14 @@ export function deriveRateconStatus(row: Record<string, unknown> | null | undefi
 export function extractDateShort(iso?: string): string {
   const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return "TBD";
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return "TBD";
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    return "TBD";
+  }
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const mi = Math.max(0, Math.min(11, Number(m[2]) - 1));
-  return `${months[mi]} ${Number(m[3])}`;
+  return `${months[month - 1]} ${day}`;
 }

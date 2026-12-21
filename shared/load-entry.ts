@@ -107,6 +107,26 @@ export interface TaiValidationIssue {
  * and Commodity Piece Count + Total Weight + Description on every line —
  * while keeping TAI Customer Organization ID strictly optional).
  */
+function isValidIsoDate(value: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function parseValidTimeHHmm(value: string): string | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(value || "").trim());
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
 export function validateTaiLoadEntry(entry: LoadEntry): TaiValidationIssue[] {
   const issues: TaiValidationIssue[] = [];
 
@@ -137,8 +157,16 @@ export function validateTaiLoadEntry(entry: LoadEntry): TaiValidationIssue[] {
           });
         }
       }
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(st.readyDate || "").trim())) {
+      if (!isValidIsoDate(String(st.readyDate || "").trim())) {
         issues.push({ field: `stops.${idx}.readyDate`, message: `${role} date (YYYY-MM-DD) is required` });
+      }
+      const openTrim = String(st.timeOpen || "").trim();
+      if (openTrim && !parseValidTimeHHmm(openTrim)) {
+        issues.push({ field: `stops.${idx}.timeOpen`, message: `${role} open time must be valid HH:mm (00:00–23:59)` });
+      }
+      const closeTrim = String(st.timeClose || "").trim();
+      if (closeTrim && !parseValidTimeHHmm(closeTrim)) {
+        issues.push({ field: `stops.${idx}.timeClose`, message: `${role} close time must be valid HH:mm (00:00–23:59)` });
       }
     });
   }
@@ -146,8 +174,11 @@ export function validateTaiLoadEntry(entry: LoadEntry): TaiValidationIssue[] {
   if (!entry.items || entry.items.length === 0) {
     issues.push({ field: "items", message: "commodities missing required fields: add at least 1 item to ship" });
   } else {
-    const totalWt = entry.items.reduce((acc, it) => acc + (Number(it.weightTotal) || 0), 0);
-    if (totalWt <= 0) {
+    const totalWt = entry.items.reduce((acc, it) => {
+      const w = Number(it.weightTotal);
+      return acc + (Number.isFinite(w) ? w : NaN);
+    }, 0);
+    if (!Number.isFinite(totalWt) || totalWt <= 0) {
       issues.push({ field: "items.weightTotal", message: "commodities missing required fields: -- total weight" });
     }
     entry.items.forEach((it, idx) => {
@@ -157,13 +188,15 @@ export function validateTaiLoadEntry(entry: LoadEntry): TaiValidationIssue[] {
           message: `Commodity Line ${idx + 1}: Commodity must include a description.`,
         });
       }
-      if ((Number(it.piecesTotal) || 0) <= 0) {
+      const pieces = Number(it.piecesTotal);
+      if (!Number.isFinite(pieces) || pieces <= 0) {
         issues.push({
           field: `items.${idx}.piecesTotal`,
           message: `Commodity Line ${idx + 1}: piece count must be at least 1.`,
         });
       }
-      if ((Number(it.weightTotal) || 0) <= 0) {
+      const weight = Number(it.weightTotal);
+      if (!Number.isFinite(weight) || weight <= 0) {
         issues.push({
           field: `items.${idx}.weightTotal`,
           message: `Commodity Line ${idx + 1}: line weight (lbs) is required.`,
@@ -227,14 +260,15 @@ function taiStopType(stop: LoadEntryStop, index: number, total: number): TaiStop
 }
 
 function toTaiDateTime(date: string, time: string, fallbackTime: string): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
-  const hhmm = /^\d{2}:\d{2}$/.test(time) ? time : fallbackTime;
+  if (!isValidIsoDate(date)) return null;
+  const hhmm = parseValidTimeHHmm(time) ?? fallbackTime;
   return `${date}T${hhmm}:00`;
 }
 
 function formatTaiAccessorialName(row: LoadEntryAccessorial): string {
   const rawName = String(row.name || "").trim();
-  const scopeLabel = `${row.scope[0].toUpperCase()}${row.scope.slice(1)}`;
+  const rawScope = String(row.scope || "shipment").trim();
+  const scopeLabel = rawScope ? `${rawScope[0].toUpperCase()}${rawScope.slice(1)}` : "Shipment";
   if (!rawName) return scopeLabel;
   if (/\s*-\s*(?:Pickup|Delivery|Shipment|Rating|Accounting|Fuel|Lumper)$/i.test(rawName)) {
     return rawName;
@@ -260,7 +294,11 @@ export function buildTaiShipmentRequest(entry: LoadEntry): Record<string, unknow
     const instructionParts = [stop.instructions, idx === 0 ? entry.specialInstructions : ""]
       .map((s) => String(s || "").trim())
       .filter(Boolean);
-    if (idx === 0 && hasHazmat && !/hazmat/i.test(instructionParts.join(" | "))) {
+    const joinedInstructions = instructionParts.join(" | ");
+    const hasPositiveHazmat = /\bhazmat\b/i.test(
+      joinedInstructions.replace(/\b(?:no|non|not)[-\s]+hazmat\b/gi, ""),
+    );
+    if (idx === 0 && hasHazmat && !hasPositiveHazmat) {
       instructionParts.unshift("HAZMAT");
     }
     return {
@@ -358,26 +396,37 @@ export function buildTaiShipmentRequest(entry: LoadEntry): Record<string, unknow
 }
 
 export function extractTaiShipmentId(body: unknown, text = ""): string {
-  const candidates: string[] = [];
-  const visit = (value: unknown, depth: number) => {
-    if (value == null || depth > 3) return;
-    if (typeof value === "number" && Number.isInteger(value) && value > 0) {
-      candidates.push(String(value));
-      return;
+  const isValidIdNumber = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= 1000;
+  const isValidIdString = (v: unknown): v is string =>
+    typeof v === "string" && /^\d{4,}$/.test(v.trim());
+  const findByKeys = (value: unknown, keys: string[], depth: number): string => {
+    if (value == null || depth > 3) return "";
+    if (depth === 0 && (isValidIdNumber(value) || isValidIdString(value))) {
+      return String(value).trim();
     }
-    if (typeof value === "string" && /^\d{4,}$/.test(value.trim())) {
-      candidates.push(value.trim());
-      return;
-    }
-    if (typeof value === "object") {
-      const obj = value as Record<string, unknown>;
-      for (const key of ["shipmentId", "ShipmentId", "id", "Id", "shipment", "data"]) {
-        if (key in obj) visit(obj[key], depth + 1);
+    if (typeof value !== "object") return "";
+    const obj = value as Record<string, unknown>;
+    for (const key of keys) {
+      if (key in obj) {
+        const val = obj[key];
+        if (isValidIdNumber(val) || isValidIdString(val)) return String(val).trim();
       }
     }
+    for (const nestKey of ["shipment", "data"]) {
+      if (nestKey in obj) {
+        const nested = obj[nestKey];
+        if (isValidIdNumber(nested) || isValidIdString(nested)) return String(nested).trim();
+        const hit = findByKeys(nested, keys, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return "";
   };
-  visit(body, 0);
-  if (candidates.length > 0) return candidates[0];
+  const explicit = findByKeys(body, ["shipmentId", "ShipmentId"], 0);
+  if (explicit) return explicit;
+  const generic = findByKeys(body, ["id", "Id"], 0);
+  if (generic) return generic;
   const rawMatch = String(text || "").trim().match(/^"?(\d{5,})"?$/);
   return rawMatch ? rawMatch[1] : "";
 }

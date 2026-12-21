@@ -77,7 +77,29 @@ const ZIP3_STATE_RANGES: ReadonlyArray<readonly [number, number, string]> = [
 
 const EXACT_ZIP5_OVERRIDES: Readonly<Record<string, string>> = {
   "06390": "NY", // Fishers Island, NY
+  "20301": "VA", // Pentagon, Arlington, VA
+  "20331": "MD", // Joint Base Andrews, MD
   "96799": "AS", // Pago Pago, American Samoa
+  "96939": "PW", // Palau
+  "96940": "PW", // Palau
+  "96941": "FM", // Federated States of Micronesia
+  "96942": "FM", // Federated States of Micronesia
+  "96943": "FM", // Federated States of Micronesia
+  "96944": "FM", // Federated States of Micronesia
+  "96950": "MP", // Northern Mariana Islands
+  "96951": "MP", // Northern Mariana Islands
+  "96952": "MP", // Northern Mariana Islands
+  "96960": "MH", // Marshall Islands
+  "96961": "MH", // Marshall Islands
+  "96962": "MH", // Marshall Islands
+  "96963": "MH", // Marshall Islands
+  "96964": "MH", // Marshall Islands
+  "96965": "MH", // Marshall Islands
+  "96966": "MH", // Marshall Islands
+  "96967": "MH", // Marshall Islands
+  "96968": "MH", // Marshall Islands
+  "96969": "MH", // Marshall Islands
+  "96970": "MH", // Marshall Islands
 };
 
 const PREFIX_TO_STATE: Array<string | null> = Array.from({ length: 1000 }, () => null);

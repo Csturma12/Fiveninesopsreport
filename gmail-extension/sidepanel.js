@@ -77,7 +77,6 @@ if (frame) {
   const targetUrl = buildPanelFrameUrl(window.location?.search || "");
   if (frame.getAttribute("src") !== targetUrl) {
     frame.setAttribute("src", targetUrl);
-    frame.src = targetUrl;
   }
 }
 
@@ -85,7 +84,6 @@ if (reloadBtn && frame) {
   reloadBtn.addEventListener("click", () => {
     const currentSrc = frame.getAttribute("src") || frame.src || buildPanelFrameUrl(window.location?.search || "");
     frame.setAttribute("src", currentSrc);
-    frame.src = currentSrc;
   });
 }
 
@@ -319,8 +317,25 @@ async function handleStorageSet(data, requestId) {
         error: "disallowed_storage_key",
       };
     }
-    const serialized = JSON.stringify(value ?? null);
-    if (serialized && serialized.length > MAX_STORAGE_VALUE_BYTES) {
+    let serialized;
+    try {
+      serialized = JSON.stringify(value ?? null);
+    } catch {
+      return {
+        type: "PF_EXT_BRIDGE_RES",
+        action: "storageSet",
+        requestId,
+        ok: false,
+        error: "invalid_storage_value",
+      };
+    }
+    const byteLength =
+      typeof serialized === "string"
+        ? typeof TextEncoder === "function"
+          ? new TextEncoder().encode(serialized).length
+          : unescape(encodeURIComponent(serialized)).length
+        : 0;
+    if (byteLength > MAX_STORAGE_VALUE_BYTES) {
       return {
         type: "PF_EXT_BRIDGE_RES",
         action: "storageSet",
@@ -385,14 +400,16 @@ async function handleBridgeMessage(data) {
         : Array.isArray(reply?.items)
           ? reply.items
           : [];
-      if (!reply?.ok) {
+      if (!reply?.ok || reply?.ingestOk === false) {
         return {
           type: "PF_EXT_BRIDGE_RES",
           action: "captureInbox",
           requestId,
           ok: false,
-          payload: { items: [] },
-          error: reply?.error || "Failed to capture Gmail inbox.",
+          ingestOk: reply?.ingestOk === undefined ? false : Boolean(reply.ingestOk),
+          ...(reply?.status ? { status: reply.status } : {}),
+          payload: { items },
+          error: reply?.error || "Failed to sync Gmail inbox.",
         };
       }
       return {
@@ -400,6 +417,8 @@ async function handleBridgeMessage(data) {
         action: "captureInbox",
         requestId,
         ok: true,
+        ...(reply?.ingestOk !== undefined ? { ingestOk: Boolean(reply.ingestOk) } : {}),
+        ...(reply?.ingested !== undefined ? { ingested: reply.ingested } : {}),
         payload: { items },
       };
     }
@@ -529,25 +548,45 @@ window.addEventListener("message", (event) => {
   if (!data || typeof data !== "object") return;
 
   if (data.type === "FIVENINES_CAPTURE_GMAIL_REQ") {
-    sendRuntimeMessage({ type: "CAPTURE_ACTIVE_GMAIL" }).then((reply) => {
-      const msg = {
-        type: "FIVENINES_GMAIL_CAPTURED",
-        requestId: data.requestId,
-        ok: Boolean(reply?.ok),
-        payload: reply?.ok ? reply.payload || null : null,
-      };
-      if (!reply?.ok) {
-        msg.error = reply?.error || "Failed to capture Gmail thread.";
-      }
-      postToPanel(msg);
-    });
+    sendRuntimeMessage({ type: "CAPTURE_ACTIVE_GMAIL" })
+      .then((reply) => {
+        const msg = {
+          type: "FIVENINES_GMAIL_CAPTURED",
+          requestId: data.requestId,
+          ok: Boolean(reply?.ok),
+          payload: reply?.ok ? reply.payload || null : null,
+        };
+        if (!reply?.ok) {
+          msg.error = reply?.error || "Failed to capture Gmail thread.";
+        }
+        postToPanel(msg);
+      })
+      .catch((err) => {
+        postToPanel({
+          type: "FIVENINES_GMAIL_CAPTURED",
+          requestId: data.requestId,
+          ok: false,
+          payload: null,
+          error: err?.message || "Failed to capture Gmail thread.",
+        });
+      });
     return;
   }
 
   if (data.type === "PF_EXT_BRIDGE") {
-    handleBridgeMessage(data).then((response) => {
-      postToPanel(response);
-    });
+    handleBridgeMessage(data)
+      .then((response) => {
+        postToPanel(response);
+      })
+      .catch((err) => {
+        postToPanel({
+          type: "PF_EXT_BRIDGE_RES",
+          action: typeof data.action === "string" ? data.action : "",
+          requestId: data.requestId,
+          ok: false,
+          error: err?.message || "Bridge message handler failed.",
+        });
+      });
   }
 });
 
@@ -570,7 +609,6 @@ chrome.runtime.onMessage.addListener((message) => {
     if (view) {
       const nextUrl = buildPanelFrameUrl(`?view=${encodeURIComponent(view)}`);
       frame.setAttribute("src", nextUrl);
-      frame.src = nextUrl;
     }
   }
 });

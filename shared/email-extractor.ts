@@ -34,29 +34,79 @@ const VALID_STATES = new Set([
   "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY",
   "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND",
   "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC",
+  "PR", "VI", "GU", "AS", "MP", "AE", "AA", "AP",
 ]);
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
 
 function addDaysIso(days: number): string {
   const d = new Date(Date.now() + days * 86_400_000);
   return d.toISOString().slice(0, 10);
 }
 
-function parseIsoDateFromText(text: string, fallbackDaysAhead = 1): string {
-  const iso = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-  if (iso) return iso[1];
+function addDaysToIso(baseIso: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(baseIso);
+  if (!m) return addDaysIso(days);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!isValidCalendarDate(year, month, day)) return addDaysIso(days);
+  const d = new Date(Date.UTC(year, month - 1, day) + days * 86_400_000);
+  return d.toISOString().slice(0, 10);
+}
 
-  const slash = text.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}|\d{2}))?\b/);
-  if (slash) {
-    const mm = slash[1].padStart(2, "0");
-    const dd = slash[2].padStart(2, "0");
+function parseIsoDateFromText(text: string, fallbackDaysAhead = 1): string {
+  for (const iso of text.matchAll(/\b(20\d{2})-(\d{2})-(\d{2})\b/g)) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    if (isValidCalendarDate(year, month, day)) {
+      return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    }
+  }
+
+  for (const slash of text.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}|\d{2}))?\b/g)) {
+    const month = Number(slash[1]);
+    const day = Number(slash[2]);
     const rawYr = slash[3];
     const yr = rawYr ? (rawYr.length === 2 ? `20${rawYr}` : rawYr) : String(new Date().getFullYear());
-    return `${yr}-${mm}-${dd}`;
+    if (isValidCalendarDate(Number(yr), month, day)) {
+      return `${yr}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
   }
 
   if (/\btoday\b/i.test(text)) return addDaysIso(0);
   if (/\btomorrow\b/i.test(text)) return addDaysIso(1);
   return addDaysIso(fallbackDaysAhead);
+}
+
+function hasNonNegatedMatch(text: string, pattern: RegExp): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  for (const match of text.matchAll(re)) {
+    const idx = match.index ?? 0;
+    const clauseStart = Math.max(
+      text.lastIndexOf(",", idx),
+      text.lastIndexOf(";", idx),
+      text.lastIndexOf(".", idx),
+      text.lastIndexOf("\n", idx),
+    );
+    const before = text.slice(Math.max(clauseStart + 1, idx - 32), idx);
+    if (
+      /(?:^|\s)(?:not|no|never|without|don'?t\s+(?:need|want|use)|do\s+not\s+(?:need|want|use))(?:\s+(?:a|an))?\s+$/i.test(
+        before,
+      )
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function extractEquipment(combined: string): {
@@ -66,11 +116,11 @@ function extractEquipment(combined: string): {
   tarpNote: string;
 } {
   const t = combined.toLowerCase();
-  const has4ftTarp = /\b4\s*(?:'|ft|foot)\s*tarps?\b/i.test(t);
-  const has8ftTarp = /\b8\s*(?:'|ft|foot)\s*tarps?\b/i.test(t);
-  const hasTarp = has4ftTarp || has8ftTarp || /\btarp(?:s|ed|ing)?\b/i.test(t);
-  const hasFlatbed = /\b(?:flatbed|flat\s*bed|fb)\b/i.test(t);
-  const hasConestoga = /\b(?:conestoga|curtain\s*side|curtainside|roll\s*tite)\b/i.test(t);
+  const has4ftTarp = hasNonNegatedMatch(t, /\b4\s*(?:'|ft|foot)\s*tarps?\b/i);
+  const has8ftTarp = hasNonNegatedMatch(t, /\b8\s*(?:'|ft|foot)\s*tarps?\b/i);
+  const hasTarp = has4ftTarp || has8ftTarp || hasNonNegatedMatch(t, /\btarp(?:s|ed|ing)?\b/i);
+  const hasFlatbed = hasNonNegatedMatch(t, /\b(?:flatbed|flat\s*bed|fb)\b/i);
+  const hasConestoga = hasNonNegatedMatch(t, /\b(?:conestoga|curtain\s*side|curtainside|roll\s*tite)\b/i);
   const tarpNote = has4ftTarp ? "4ft Tarps Required" : has8ftTarp ? "8ft Tarps Required" : hasTarp ? "Tarps Required" : "";
 
   if (hasFlatbed && hasConestoga) {
@@ -85,16 +135,22 @@ function extractEquipment(combined: string): {
       "48 ft Conestoga / Curtain Side",
       "53 ft Flatbed | Tarp",
       "53 ft Flatbed",
-    ];
+    ].filter((alt) => alt !== primary);
     return { trailerType: primary, equipmentLength: primary.startsWith("53") ? "53" : "48", alternates, tarpNote };
   }
 
   if (hasConestoga) {
     const primary = /\b48\b/.test(t) ? "48 ft Conestoga / Curtain Side" : "53 ft Conestoga / Curtain Side";
+    const alternates = [
+      "48 ft Flatbed | Tarp",
+      "53 ft Flatbed | Tarp",
+      "48 ft Conestoga / Curtain Side",
+      "53 ft Conestoga / Curtain Side",
+    ].filter((alt) => alt !== primary);
     return {
       trailerType: primary,
       equipmentLength: primary.startsWith("48") ? "48" : "53",
-      alternates: ["48 ft Flatbed | Tarp", "53 ft Flatbed | Tarp", "48 ft Conestoga / Curtain Side", "53 ft Conestoga / Curtain Side"],
+      alternates,
       tarpNote,
     };
   }
@@ -108,15 +164,21 @@ function extractEquipment(combined: string): {
       : is53
       ? "53 ft Flatbed"
       : "48 ft Flatbed";
+    const alternates = [
+      "53 ft Flatbed | Tarp",
+      "53 ft Conestoga / Curtain Side",
+      "48 ft Flatbed",
+      "53 ft Van | Dry",
+    ].filter((alt) => alt !== primary);
     return {
       trailerType: primary,
       equipmentLength: is53 ? "53" : "48",
-      alternates: ["53 ft Flatbed | Tarp", "53 ft Conestoga / Curtain Side", "48 ft Flatbed", "53 ft Van | Dry"],
+      alternates,
       tarpNote,
     };
   }
 
-  if (/\b(?:step\s*deck|stepdeck|drop\s*deck)\b/i.test(t)) {
+  if (hasNonNegatedMatch(t, /\b(?:step\s*deck|stepdeck|drop\s*deck)\b/i)) {
     const is48 = /\b48\b/.test(t);
     return {
       trailerType: is48 ? "48 ft Step Deck" : "53 ft Step Deck",
@@ -126,7 +188,7 @@ function extractEquipment(combined: string): {
     };
   }
 
-  if (/\b(?:reefer|refrigerated|temp\s*controlled)\b/i.test(t)) {
+  if (hasNonNegatedMatch(t, /\b(?:reefer|refrigerated|temp\s*controlled)\b/i)) {
     return {
       trailerType: "53 ft Van | Reefer",
       equipmentLength: "53",
@@ -135,7 +197,7 @@ function extractEquipment(combined: string): {
     };
   }
 
-  if (/\bhot\s*shot\b/i.test(t)) {
+  if (hasNonNegatedMatch(t, /\bhot\s*shot\b/i)) {
     return {
       trailerType: "40 ft HotShot",
       equipmentLength: "40",
@@ -144,7 +206,7 @@ function extractEquipment(combined: string): {
     };
   }
 
-  if (/\b(?:drayage|container|intermodal)\b/i.test(t)) {
+  if (hasNonNegatedMatch(t, /\b(?:drayage|container|intermodal)\b/i)) {
     return {
       trailerType: /\bhigh\s*cube\b/i.test(t) ? "Container - High Cube" : "Container - Standard",
       equipmentLength: "40",
@@ -169,6 +231,49 @@ interface ParsedStopCandidate {
   zipCode: string;
 }
 
+const STREET_SUFFIX_REGEX =
+  /\b(?:Dr|Drive|Way|Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Pkwy|Parkway|Ln|Lane|Ct|Court|Cir|Circle|Hwy|Highway|Industrial)\b\.?/gi;
+
+const CLEAN_STOP_PREFIX_REGEX =
+  /^(?:pickup|pick\s*up|pick\s*\d+|drop|deliver(?:y)?(?:\s*to)?|shipper|consignee|stop\s*\d+|from|to)\s*:?\s*/i;
+
+const NOISE_COMPANY_REGEX =
+  /\b(?:please|tomorrow|today|need|quote|send|book|take|tarps?|flatbed|conestoga|hello|team|hi)\b/i;
+
+function cleanCompanyCandidate(raw: string): string {
+  const cleaned = raw
+    .replace(/[\s,|@—-]+$/i, "")
+    .replace(/\s+\bat\b\s*$/i, "")
+    .replace(CLEAN_STOP_PREFIX_REGEX, "")
+    .trim();
+  if (cleaned.length >= 3 && cleaned.length <= 48 && !NOISE_COMPANY_REGEX.test(cleaned)) {
+    return cleaned;
+  }
+  return "";
+}
+
+function parseStreetAndCompanyFromSegment(segment: string): { company: string; street: string } | null {
+  const trimmed = segment.trim().replace(/,$/, "");
+  if (!trimmed) return null;
+  let bestStreet = "";
+  let bestStart = -1;
+
+  for (const numMatch of trimmed.matchAll(/\b(\d{1,6})[ \t]+/g)) {
+    const start = numMatch.index ?? 0;
+    const candidate = trimmed.slice(start).trim();
+    if (candidate.length < 5 || candidate.length > 80) continue;
+    STREET_SUFFIX_REGEX.lastIndex = 0;
+    if (!STREET_SUFFIX_REGEX.test(candidate)) continue;
+    bestStreet = candidate;
+    bestStart = start;
+  }
+
+  if (!bestStreet || bestStart < 0) return null;
+  const beforeStreet = trimmed.slice(0, bestStart).replace(/[\s,]+$/, "");
+  const companyPart = beforeStreet.split(/(?:,|@|—|\s+-\s+|\s+\bat\b\s+)/i).pop() || "";
+  return { company: cleanCompanyCandidate(companyPart), street: bestStreet };
+}
+
 function extractAddressCandidates(
   text: string,
   facilities: SavedFacility[],
@@ -176,25 +281,61 @@ function extractAddressCandidates(
   const candidates: ParsedStopCandidate[] = [];
   const seen = new Set<string>();
 
-  // 1. Full street + city + state + zip matches (e.g. "300 Tomlinson Drive, Zelienople, PA 16063")
-  const fullAddrRegex =
-    /(?:([A-Za-z0-9][A-Za-z0-9 .,'&/-]{2,55}?)\s*(?:,|at|@|-|—|\n)\s*)?(\d{1,6}\s+[A-Za-z0-9 .#-]{3,50}?(?:Dr|Drive|Way|Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Pkwy|Parkway|Ln|Lane|Ct|Circle|Hwy|Industrial)[^,\n]*)[,\s]+([A-Za-z .'-]{2,30})[,\s]+([A-Z]{2})\s*,?\s*(\d{5})\b/gi;
-
-  for (const m of text.matchAll(fullAddrRegex)) {
-    const cleanedCompany = (m[1] || "")
-      .replace(/^(?:pickup|pick\s*up|pick\s*\d+|drop|deliver(?:y)?(?:\s*to)?|shipper|consignee|stop\s*\d+|from|to)\s*:?\s*/i, "")
-      .trim();
-    const rawCompany =
-      cleanedCompany.length >= 3 &&
-      cleanedCompany.length <= 48 &&
-      !/\b(?:please|tomorrow|today|need|quote|send|book|take|tarps?|flatbed|conestoga|hello|team|hi)\b/i.test(cleanedCompany)
-        ? cleanedCompany
-        : "";
-    const streetAddress = (m[2] || "").trim().replace(/,$/, "");
-    const city = (m[3] || "").trim();
-    const state = (m[4] || "").toUpperCase();
-    const zipCode = (m[5] || "").trim();
+  // 1. Linear-time full street + city + UPPERCASE state + zip extraction anchored on "ST ZIP"
+  const stateZipAnchor = /\b([A-Z]{2})(?:,[ \t]*|[ \t]+)(\d{5})\b/g;
+  for (const m of text.matchAll(stateZipAnchor)) {
+    const state = m[1];
+    const zipCode = m[2];
     if (!VALID_STATES.has(state)) continue;
+
+    const matchIdx = m.index ?? 0;
+    const lineStart = text.lastIndexOf("\n", Math.max(0, matchIdx - 1)) + 1;
+    const prefixStart = Math.max(lineStart, matchIdx - 140);
+    const lineBefore = text.slice(prefixStart, matchIdx).replace(/[, \t]+$/, "");
+    if (!lineBefore) continue;
+
+    let rawCompany = "";
+    let streetAddress = "";
+    let city = "";
+
+    const lastComma = lineBefore.lastIndexOf(",");
+    if (lastComma >= 0) {
+      const afterComma = lineBefore.slice(lastComma + 1).trim();
+      const beforeComma = lineBefore.slice(0, lastComma).trim();
+      if (/^[A-Za-z][A-Za-z .'-]{1,29}$/.test(afterComma)) {
+        const parsed = parseStreetAndCompanyFromSegment(beforeComma);
+        if (parsed) {
+          city = afterComma;
+          streetAddress = parsed.street;
+          rawCompany = parsed.company;
+        }
+      }
+    }
+
+    if (!city || !streetAddress) {
+      let lastSuffixEnd = -1;
+      STREET_SUFFIX_REGEX.lastIndex = 0;
+      for (const sm of lineBefore.matchAll(STREET_SUFFIX_REGEX)) {
+        lastSuffixEnd = (sm.index ?? 0) + sm[0].length;
+      }
+      if (lastSuffixEnd > 0) {
+        const maybeCity = lineBefore.slice(lastSuffixEnd).replace(/^[, \t]+/, "").trim();
+        const streetSeg = lineBefore.slice(0, lastSuffixEnd).trim();
+        if (/^[A-Za-z][A-Za-z .'-]{1,29}$/.test(maybeCity)) {
+          const parsed = parseStreetAndCompanyFromSegment(streetSeg);
+          if (parsed) {
+            city = maybeCity;
+            streetAddress = parsed.street;
+            rawCompany = parsed.company;
+          }
+        }
+      }
+    }
+
+    if (!city || !streetAddress) continue;
+    city = city.replace(/^(?:in|to|from|at)\s+/i, "").trim();
+    if (city.length < 2) continue;
+
     const key = `${city.toUpperCase()}|${state}|${zipCode}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -213,10 +354,10 @@ function extractAddressCandidates(
   }
 
   // 2. Fallback: "City, ST ZIP" or "City ST ZIP"
-  const cityStateZipRegex = /\b([A-Za-z][A-Za-z .'-]{2,28})[,\s]+([A-Z]{2})\s+(\d{5})\b/g;
+  const cityStateZipRegex = /\b([A-Za-z][A-Za-z.'-]{1,20}(?:[ \t]+[A-Za-z.'-]{1,20}){0,2})(?:,[ \t]*|[ \t]+)([A-Z]{2})(?:,[ \t]*|[ \t]+)(\d{5})\b/g;
   for (const m of text.matchAll(cityStateZipRegex)) {
     const city = m[1].trim().replace(/^(?:in|to|from|at)\s+/i, "");
-    const state = m[2].toUpperCase();
+    const state = m[2];
     const zipCode = m[3];
     if (!VALID_STATES.has(state)) continue;
     const key = `${city.toUpperCase()}|${state}|${zipCode}`;
@@ -236,10 +377,10 @@ function extractAddressCandidates(
 
   // 3. Fallback: known city names like "Zelienople PA" -> "Lithonia GA"
   if (candidates.length < 2) {
-    const cityOnlyRegex = /\b([A-Za-z][A-Za-z .'-]{2,26})[,\s]+([A-Z]{2})\b/g;
+    const cityOnlyRegex = /\b([A-Za-z][A-Za-z.'-]{1,20}(?:[ \t]+[A-Za-z.'-]{1,20}){0,2})(?:,[ \t]*|[ \t]+)([A-Z]{2})\b/g;
     for (const m of text.matchAll(cityOnlyRegex)) {
       const city = m[1].trim().replace(/^(?:from|to|in|at|into)\s+/i, "");
-      const state = m[2].toUpperCase();
+      const state = m[2];
       if (!VALID_STATES.has(state)) continue;
       const known = KNOWN_CITY_STATE_ZIPS[`${city.toUpperCase()}|${state}`];
       const facHit = facilities.find(
@@ -286,7 +427,7 @@ function matchCustomer(
   if (senderLower.includes("larkin") || lower.includes("larkin") || lower.includes("tomlinson") || lower.includes("varkel")) {
     return { name: "LARKIN REFRACTORY SOLUTIONS", taiOrganizationId: "698049" };
   }
-  if (senderLower.includes("imc") || lower.includes("imc logistics")) {
+  if (/@imc(?:logistics)?\./i.test(senderLower) || /\bimc\b/.test(senderLower) || lower.includes("imc logistics")) {
     return { name: "IMC LOGISTICS", taiOrganizationId: "737173" };
   }
   return { name: "", taiOrganizationId: "" };
@@ -307,30 +448,38 @@ export function extractLoadEntryFromEmail(
   const equip = extractEquipment(combined);
   const containers = extractContainerNumbers(combined);
 
-  // Extract PO / Ref #
+  // Extract PO / Ref # (skip mailing "PO Box ...")
   const poMatch =
     combined.match(/\bP26\d{4}[A-Z0-9]*(?:\s*\/\s*P26\d{4}[A-Z0-9]*)?/i) ||
-    combined.match(/\b(?:Customer\s*PO|PO)\s*#?\s*:?\s*([A-Z0-9][A-Z0-9/_ -]{2,24})/i);
+    combined.match(/\b(?:Customer\s*PO|PO)(?!\s*:?\s*box\b)\s*#?\s*:?\s*([A-Z0-9][A-Z0-9/_ -]{2,24})/i);
   const customerPO = poMatch ? (poMatch[1] || poMatch[0]).trim() : containers[0] || "";
 
-  // Extract Weight in lbs
-  const wtMatches = [...combined.matchAll(/(\d{1,3}(?:,\d{3})+|\d{4,6})\s*(?:lbs?|#|pounds?)\b/gi)];
-  const totalWeight = wtMatches.reduce((acc, m) => acc + Number(m[1].replace(/,/g, "")), 0) || 40000;
+  // Extract Weight in lbs (prefer explicit labeled total to avoid double-counting components)
+  const explicitTotalMatch =
+    combined.match(/\b(?:total\s*(?:weight|wt)|gross\s*(?:weight|wt))\s*[:=-]?\s*(\d{1,3}(?:,\d{3})+|\d{1,6})\s*(?:lbs?|pounds?|#)?\b/i) ||
+    combined.match(/\b(\d{1,3}(?:,\d{3})+|\d{1,6})\s*(?:lbs?|pounds?)\s+total\b/i);
+  let totalWeight = explicitTotalMatch ? Number(explicitTotalMatch[1].replace(/,/g, "")) : 0;
+  if (!totalWeight) {
+    const wtMatches = [
+      ...combined.matchAll(/(\d{1,3}(?:,\d{3})+|\d{1,6})\s*(?:lbs?|pounds?)\b|(\d{1,3}(?:,\d{3})+|\d{4,6})\s*#/gi),
+    ];
+    totalWeight = wtMatches.reduce((acc, m) => acc + Number((m[1] || m[2]).replace(/,/g, "")), 0) || 40000;
+  }
 
-  // Extract Pieces & Packaging
+  // Extract Pieces & Packaging (only emit values valid in TAI_CREATE_PACKAGING_TYPES)
   const pkgMatch = combined.match(/\b(\d{1,4})\s+(pallets?|skids?|crates?|cartons?|boxes?|coils?|bundles?|drums?|containers?)\b/i);
   const piecesTotal = pkgMatch ? Math.max(1, Number(pkgMatch[1])) : 1;
   const rawPkg = (pkgMatch?.[2] || "Pallet").toLowerCase();
   const packagingType = rawPkg.startsWith("container")
     ? "Container"
-    : rawPkg.startsWith("skid")
+    : rawPkg.startsWith("skid") || rawPkg.startsWith("coil")
     ? "Skid"
     : rawPkg.startsWith("crate")
     ? "Crate"
     : rawPkg.startsWith("carton") || rawPkg.startsWith("box")
     ? "Carton"
-    : rawPkg.startsWith("coil")
-    ? "Coil"
+    : rawPkg.startsWith("drum")
+    ? "Drum"
     : rawPkg.startsWith("bundle")
     ? "Bundle"
     : "Pallet";
@@ -338,7 +487,9 @@ export function extractLoadEntryFromEmail(
   // Extract Commodity Description
   let commodityDesc = "";
   const explicitCommMatch = combined.match(/(?:Commodity|Product|Material|Freight|Description)\s*[:=-]\s*([^\n.;]+)/i);
-  const dashAfterPallets = combined.match(/\b\d{1,4}\s+(?:pallets?|skids?|crates?|cartons?)\s*[-–—of]+\s*([^\n.;]+(?:\band\b[^\n.;]+)?)/i);
+  const dashAfterPallets = combined.match(
+    /\b\d{1,4}\s+(?:pallets?|skids?|crates?|cartons?|boxes?|coils?|bundles?|drums?)(?:\s*[-–—]+\s*|\s+\bof\b\s+)([^\n.;]+(?:\band\b[^\n.;]+)?)/i,
+  );
   if (explicitCommMatch) {
     commodityDesc = explicitCommMatch[1].trim();
   } else if (dashAfterPallets) {
@@ -357,7 +508,7 @@ export function extractLoadEntryFromEmail(
 
   // Build Ready/Delivery dates
   const puDate = parseIsoDateFromText(combined, 1);
-  const delDate = addDaysIso(Math.max(2, puDate === addDaysIso(0) ? 1 : 2));
+  const delDate = addDaysToIso(puDate, 1);
 
   const stops: LoadEntryStop[] =
     candidates.length >= 2

@@ -79,6 +79,8 @@ export const QUICK_ACCESSORIALS: Record<AccessorialScope, string[]> = {
 };
 
 export function searchAccessorials(query: string, exclude: ReadonlySet<string> = new Set(), limit = 10): AccessorialOption[] {
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 10;
+  if (safeLimit === 0) return [];
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
   const scored: Array<[number, AccessorialOption]> = [];
@@ -94,7 +96,7 @@ export function searchAccessorials(query: string, exclude: ReadonlySet<string> =
   }
   return scored
     .sort((a, b) => a[0] - b[0] || a[1].name.localeCompare(b[1].name))
-    .slice(0, limit)
+    .slice(0, safeLimit)
     .map(([, opt]) => opt);
 }
 
