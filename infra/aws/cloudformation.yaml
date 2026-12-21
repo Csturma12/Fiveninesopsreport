@@ -1,0 +1,445 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Five Nines Operations Platform (Fiveninesopsreport) on AWS App Runner with
+  private Amazon ECR repository, least-privilege IAM roles, Secrets Manager
+  references, HTTPS termination, autoscaling, and /healthz health checks.
+
+Parameters:
+  DeployService:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set to "false" during initial bootstrap to create only the ECR repository
+      and IAM roles before pushing the first container image.
+
+  ServiceName:
+    Type: String
+    Default: fivenines-ops
+    AllowedPattern: "^[a-z][a-z0-9-]{2,38}[a-z0-9]$"
+    Description: AWS App Runner service name (4-40 lowercase alphanumeric chars or hyphens).
+
+  EcrRepositoryName:
+    Type: String
+    Default: fivenines-ops
+    AllowedPattern: "^[a-z0-9]+(?:[._-][a-z0-9]+)*$"
+    Description: Amazon ECR repository name for container images.
+
+  ImageTag:
+    Type: String
+    Default: latest
+    MinLength: 1
+    Description: Container image tag in ECR to deploy (prefer an immutable git SHA).
+
+  Cpu:
+    Type: String
+    Default: "512"
+    AllowedValues: ["256", "512", "1024", "2048", "4096"]
+    Description: >-
+      App Runner vCPU units (256=0.25 vCPU, 512=0.5 vCPU, 1024=1 vCPU, etc.).
+      Valid CPU/Memory pairings: 256->512|1024, 512->1024, 1024->2048|3072|4096,
+      2048->4096|6144, 4096->8192|10240|12288.
+
+  Memory:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["512", "1024", "2048", "3072", "4096", "6144", "8192", "10240", "12288"]
+    Description: App Runner memory in MB (must match a valid pairing for Cpu).
+
+  MinInstances:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 25
+    Description: Minimum warm instances (keep >= 1 for the write-back poller and SSE).
+
+  MaxInstances:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 25
+    Description: Maximum autoscaled instances.
+
+  MaxConcurrency:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 200
+    Description: Max concurrent HTTP requests per instance before scaling out.
+
+  # ---------- Non-secret runtime configuration ----------
+  AppBaseUrl:
+    Type: String
+    Default: ""
+    Description: >-
+      Public HTTPS base URL (e.g. App Runner URL or custom domain). Required when
+      AuthProvider=workos and strongly recommended for Google OAuth callbacks.
+
+  AuthProvider:
+    Type: String
+    Default: google
+    AllowedValues: ["google", "workos"]
+    Description: Staff authentication provider ("google" or "workos").
+
+  GoogleClientId:
+    Type: String
+    Default: ""
+    Description: Google OAuth 2.0 client ID (required when AuthProvider=google).
+
+  WorkosClientId:
+    Type: String
+    Default: ""
+    Description: WorkOS client ID (required when AuthProvider=workos).
+
+  GmailFreightToolkitOauthClientIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated allowed Gmail Freight Toolkit OAuth client IDs.
+
+  AllowedStaffEmails:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional comma-separated extra allowed staff emails, or "*" to allow all
+      verified staff domains. Leave empty for default owner-only allowlist.
+
+  SupabaseUrl:
+    Type: String
+    Default: ""
+    Description: Supabase project HTTPS URL.
+
+  TaiBaseUrl:
+    Type: String
+    Default: "https://primaryfreightllc.taicloud.net"
+    Description: TAI Cloud API base URL.
+
+  AllowLiveTaiWrites:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Gate for live TAI writes (default "false" safe sandbox mode).
+
+  TaiWritebackEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enable TAI shipment write-back integration.
+
+  BillingTaiWriteEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enable billing TAI write-back.
+
+  TaiAddressBookSaveEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable TAI address book save writes.
+
+  TaiWritebackPollerEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Enable background carrier/buy write-back poller.
+
+  TaiWritebackPollerScope:
+    Type: String
+    Default: own
+    AllowedValues: ["own", "all"]
+    Description: Write-back poller scope ("own" for fivenines-ops rows, or "all").
+
+  PfdBaseUrl:
+    Type: String
+    Default: ""
+    Description: Primary Freight Dashboard HTTPS base URL for /api/pfd/* gateway.
+
+  PfdGatewayTimeoutMs:
+    Type: String
+    Default: "60000"
+    AllowedPattern: "^[0-9]+$"
+    Description: Timeout in milliseconds for PFD gateway upstream requests.
+
+  TeeWebhookUrl:
+    Type: String
+    Default: ""
+    Description: Optional secondary webhook forwarding URL.
+
+  # ---------- AWS Secrets Manager ARNs (no raw secret values) ----------
+  SupabaseServiceRoleKeySecretArn:
+    Type: String
+    Default: ""
+    Description: Secrets Manager ARN containing SUPABASE_SERVICE_ROLE_KEY.
+
+  SessionSecretArn:
+    Type: String
+    Default: ""
+    Description: Secrets Manager ARN containing SESSION_SECRET (required in production).
+
+  GoogleClientSecretArn:
+    Type: String
+    Default: ""
+    Description: Secrets Manager ARN containing GOOGLE_CLIENT_SECRET (required when AuthProvider=google).
+
+  WorkosApiKeySecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager ARN containing WORKOS_API_KEY.
+
+  TaiWebhookSecretArn:
+    Type: String
+    Default: ""
+    Description: Strongly recommended Secrets Manager ARN containing TAI_WEBHOOK_SECRET.
+
+  PfdGatewayTokenSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional Secrets Manager ARN containing PFD_GATEWAY_TOKEN (at least 32 chars;
+      replaces/aliases OPS_GATEWAY_TOKEN).
+
+Conditions:
+  ShouldDeployService: !Equals [!Ref DeployService, "true"]
+  HasAppBaseUrl: !Not [!Equals [!Ref AppBaseUrl, ""]]
+  HasGoogleClientId: !Not [!Equals [!Ref GoogleClientId, ""]]
+  HasWorkosClientId: !Not [!Equals [!Ref WorkosClientId, ""]]
+  HasGmailOauthClientIds: !Not [!Equals [!Ref GmailFreightToolkitOauthClientIds, ""]]
+  HasAllowedStaffEmails: !Not [!Equals [!Ref AllowedStaffEmails, ""]]
+  HasSupabaseUrl: !Not [!Equals [!Ref SupabaseUrl, ""]]
+  HasPfdBaseUrl: !Not [!Equals [!Ref PfdBaseUrl, ""]]
+  HasTeeWebhookUrl: !Not [!Equals [!Ref TeeWebhookUrl, ""]]
+  HasSupabaseServiceRoleKeySecret: !Not [!Equals [!Ref SupabaseServiceRoleKeySecretArn, ""]]
+  HasSessionSecret: !Not [!Equals [!Ref SessionSecretArn, ""]]
+  HasGoogleClientSecret: !Not [!Equals [!Ref GoogleClientSecretArn, ""]]
+  HasWorkosApiKeySecret: !Not [!Equals [!Ref WorkosApiKeySecretArn, ""]]
+  HasTaiWebhookSecret: !Not [!Equals [!Ref TaiWebhookSecretArn, ""]]
+  HasPfdGatewayTokenSecret: !Not [!Equals [!Ref PfdGatewayTokenSecretArn, ""]]
+  HasAnySecret: !Or
+    - !Condition HasSupabaseServiceRoleKeySecret
+    - !Condition HasSessionSecret
+    - !Condition HasGoogleClientSecret
+    - !Condition HasWorkosApiKeySecret
+    - !Condition HasTaiWebhookSecret
+    - !Condition HasPfdGatewayTokenSecret
+
+Resources:
+  EcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref EcrRepositoryName
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[
+            {"rulePriority":1,"description":"Expire untagged images after 14 days","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":14},"action":{"type":"expire"}},
+            {"rulePriority":2,"description":"Retain last 20 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":20},"action":{"type":"expire"}}
+          ]}
+
+  AppRunnerEcrAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: build.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess"
+
+  AppRunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+
+  # Separate policy resource so empty secret lists are never rendered when bootstrapping.
+  # If any secret uses a customer-managed KMS key (CMK), also grant kms:Decrypt on that key ARN.
+  AppRunnerSecretsPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasAnySecret
+    Properties:
+      PolicyName: !Sub "${ServiceName}-secrets-read"
+      Roles:
+        - !Ref AppRunnerInstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource:
+              - !If [HasSupabaseServiceRoleKeySecret, !Ref SupabaseServiceRoleKeySecretArn, !Ref "AWS::NoValue"]
+              - !If [HasSessionSecret, !Ref SessionSecretArn, !Ref "AWS::NoValue"]
+              - !If [HasGoogleClientSecret, !Ref GoogleClientSecretArn, !Ref "AWS::NoValue"]
+              - !If [HasWorkosApiKeySecret, !Ref WorkosApiKeySecretArn, !Ref "AWS::NoValue"]
+              - !If [HasTaiWebhookSecret, !Ref TaiWebhookSecretArn, !Ref "AWS::NoValue"]
+              - !If [HasPfdGatewayTokenSecret, !Ref PfdGatewayTokenSecretArn, !Ref "AWS::NoValue"]
+
+  AppRunnerAutoScalingConfig:
+    Type: AWS::AppRunner::AutoScalingConfiguration
+    Condition: ShouldDeployService
+    Properties:
+      MinSize: !Ref MinInstances
+      MaxSize: !Ref MaxInstances
+      MaxConcurrency: !Ref MaxConcurrency
+
+  AppRunnerService:
+    Type: AWS::AppRunner::Service
+    Condition: ShouldDeployService
+    DependsOn:
+      - AppRunnerEcrAccessRole
+      - AppRunnerInstanceRole
+    Properties:
+      ServiceName: !Ref ServiceName
+      AutoScalingConfigurationArn: !GetAtt AppRunnerAutoScalingConfig.AutoScalingConfigurationArn
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: /healthz
+        Interval: 20
+        Timeout: 5
+        HealthyThreshold: 1
+        UnhealthyThreshold: 5
+      InstanceConfiguration:
+        Cpu: !Ref Cpu
+        Memory: !Ref Memory
+        InstanceRoleArn: !GetAtt AppRunnerInstanceRole.Arn
+      NetworkConfiguration:
+        IngressConfiguration:
+          IsPubliclyAccessible: true
+        EgressConfiguration:
+          EgressType: DEFAULT
+      SourceConfiguration:
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerEcrAccessRole.Arn
+        AutoDeploymentsEnabled: false
+        ImageRepository:
+          ImageRepositoryType: ECR
+          ImageIdentifier: !Sub "${EcrRepository.RepositoryUri}:${ImageTag}"
+          ImageConfiguration:
+            # App Runner injects PORT automatically from this setting; do NOT duplicate PORT in RuntimeEnvironmentVariables.
+            Port: "5000"
+            RuntimeEnvironmentVariables:
+              - Name: NODE_ENV
+                Value: production
+              - Name: AUTH_PROVIDER
+                Value: !Ref AuthProvider
+              - Name: TAI_BASE_URL
+                Value: !Ref TaiBaseUrl
+              - Name: ALLOW_LIVE_TAI_WRITES
+                Value: !Ref AllowLiveTaiWrites
+              - Name: TAI_WRITEBACK_ENABLED
+                Value: !Ref TaiWritebackEnabled
+              - Name: BILLING_TAI_WRITE_ENABLED
+                Value: !Ref BillingTaiWriteEnabled
+              - Name: TAI_ADDRESS_BOOK_SAVE_ENABLED
+                Value: !Ref TaiAddressBookSaveEnabled
+              - Name: TAI_WRITEBACK_POLLER_ENABLED
+                Value: !Ref TaiWritebackPollerEnabled
+              - Name: TAI_WRITEBACK_POLLER_SCOPE
+                Value: !Ref TaiWritebackPollerScope
+              - Name: PFD_GATEWAY_TIMEOUT_MS
+                Value: !Ref PfdGatewayTimeoutMs
+              - !If
+                - HasAppBaseUrl
+                - Name: APP_BASE_URL
+                  Value: !Ref AppBaseUrl
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasGoogleClientId
+                - Name: GOOGLE_CLIENT_ID
+                  Value: !Ref GoogleClientId
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasWorkosClientId
+                - Name: WORKOS_CLIENT_ID
+                  Value: !Ref WorkosClientId
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasGmailOauthClientIds
+                - Name: GMAIL_FREIGHT_TOOLKIT_OAUTH_CLIENT_IDS
+                  Value: !Ref GmailFreightToolkitOauthClientIds
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasAllowedStaffEmails
+                - Name: ALLOWED_STAFF_EMAILS
+                  Value: !Ref AllowedStaffEmails
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasSupabaseUrl
+                - Name: SUPABASE_URL
+                  Value: !Ref SupabaseUrl
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasPfdBaseUrl
+                - Name: PFD_BASE_URL
+                  Value: !Ref PfdBaseUrl
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasTeeWebhookUrl
+                - Name: TEE_WEBHOOK_URL
+                  Value: !Ref TeeWebhookUrl
+                - !Ref "AWS::NoValue"
+            RuntimeEnvironmentSecrets: !If
+              - HasAnySecret
+              - - !If
+                  - HasSupabaseServiceRoleKeySecret
+                  - Name: SUPABASE_SERVICE_ROLE_KEY
+                    Value: !Ref SupabaseServiceRoleKeySecretArn
+                  - !Ref "AWS::NoValue"
+                - !If
+                  - HasSessionSecret
+                  - Name: SESSION_SECRET
+                    Value: !Ref SessionSecretArn
+                  - !Ref "AWS::NoValue"
+                - !If
+                  - HasGoogleClientSecret
+                  - Name: GOOGLE_CLIENT_SECRET
+                    Value: !Ref GoogleClientSecretArn
+                  - !Ref "AWS::NoValue"
+                - !If
+                  - HasWorkosApiKeySecret
+                  - Name: WORKOS_API_KEY
+                    Value: !Ref WorkosApiKeySecretArn
+                  - !Ref "AWS::NoValue"
+                - !If
+                  - HasTaiWebhookSecret
+                  - Name: TAI_WEBHOOK_SECRET
+                    Value: !Ref TaiWebhookSecretArn
+                  - !Ref "AWS::NoValue"
+                - !If
+                  - HasPfdGatewayTokenSecret
+                  - Name: PFD_GATEWAY_TOKEN
+                    Value: !Ref PfdGatewayTokenSecretArn
+                  - !Ref "AWS::NoValue"
+              - !Ref "AWS::NoValue"
+
+Outputs:
+  EcrRepositoryUri:
+    Description: Amazon ECR repository URI for pushing container images.
+    Value: !GetAtt EcrRepository.RepositoryUri
+
+  ServiceUrl:
+    Condition: ShouldDeployService
+    Description: HTTPS URL of the deployed AWS App Runner service.
+    Value: !Sub "https://${AppRunnerService.ServiceUrl}"
+
+  ServiceHostname:
+    Condition: ShouldDeployService
+    Description: Bare hostname of the AWS App Runner service.
+    Value: !GetAtt AppRunnerService.ServiceUrl
+
+  ServiceArn:
+    Condition: ShouldDeployService
+    Description: ARN of the AWS App Runner service.
+    Value: !GetAtt AppRunnerService.ServiceArn
