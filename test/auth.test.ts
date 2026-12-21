@@ -8,6 +8,7 @@ import {
   REQUIRED_PRODUCTION_AUTH_ENV,
   allowsLocalDevPreview,
   assertProductionAuthConfig,
+  getStaffGmailAccessToken,
   isAuthEnforced,
   isLoopbackAddress,
   isProductionAuthMisconfigured,
@@ -15,6 +16,7 @@ import {
   missingProductionAuthEnv,
   registerAuth,
   resolveSessionSecret,
+  setStaffGmailAccessToken,
   signSession,
   verifySessionToken,
 } from "../server/auth";
@@ -292,6 +294,125 @@ test("WorkOS preview uses PKCE and admits only verified, permitted users", async
       assert.equal(crypto.createHash("sha256").update(verifier).digest("base64url"), url.searchParams.get("code_challenge"));
       const cookie = signedIn.headers.getSetCookie().find((v) => v.startsWith(COOKIE_NAME + "="))!.split(";")[0];
       assert.equal((await (await fetchLocal("/api/bootstrap", cookie)).json()).user.mode, "workos");
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("assertProductionAuthConfig throws a clear error for an invalid WorkOS APP_BASE_URL", () => {
+  assert.throws(
+    () =>
+      assertProductionAuthConfig({
+        NODE_ENV: "production",
+        AUTH_PROVIDER: "workos",
+        WORKOS_CLIENT_ID: "client_test",
+        APP_BASE_URL: "not-a-valid-url",
+        SESSION_SECRET: PROD_SECRETS.SESSION_SECRET,
+      }),
+    /APP_BASE_URL must be a valid URL when AUTH_PROVIDER=workos/,
+  );
+});
+
+test("Google OAuth enforces signed CSRF state cookie, blocks open redirects, handles errors, and clears Gmail token on logout", async () => {
+  setEnv({ NODE_ENV: "production", APP_BASE_URL: FLY_URL, ...PROD_SECRETS });
+  const realFetch = globalThis.fetch;
+  let tokenFetchSignalPresent = false;
+  globalThis.fetch = async (input, init) => {
+    const urlStr = String(input);
+    if (urlStr === "https://oauth2.googleapis.com/token") {
+      tokenFetchSignalPresent = init?.signal instanceof AbortSignal;
+      return Response.json({
+        id_token: "header.payload.sig",
+        access_token: "ya29.test-gmail-token",
+        expires_in: 3600,
+      });
+    }
+    if (urlStr.startsWith("https://oauth2.googleapis.com/tokeninfo?id_token=")) {
+      return Response.json({
+        email: "chriss@primarycompanies.com",
+        email_verified: true,
+        hd: "primarycompanies.com",
+        name: "Chris",
+      });
+    }
+    return realFetch(input, init);
+  };
+  try {
+    await withServer(async (base) => {
+      const fetchLocal = (path: string, init: RequestInit = {}) =>
+        realFetch(base + path, { redirect: "manual", ...init });
+
+      // Open redirect attempt must be neutralized and state must be random (not returnTo).
+      const startEvil = await fetchLocal("/auth/google?returnTo=//evil.com/phish");
+      assert.equal(startEvil.status, 302);
+      const authUrl = new URL(startEvil.headers.get("location")!);
+      assert.equal(authUrl.origin, "https://accounts.google.com");
+      const state = authUrl.searchParams.get("state")!;
+      assert.ok(state.length >= 24);
+      assert.equal(state.includes("evil"), false);
+      const setCookie = startEvil.headers.getSetCookie()[0];
+      assert.match(setCookie, /^__Host-fivenines_google_login=/);
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /Secure/i);
+      assert.match(setCookie, /SameSite=Lax/i);
+      const loginCookie = setCookie.split(";")[0];
+
+      // Missing cookie, wrong state, or tampered cookie must return 400.
+      assert.equal((await fetchLocal(`/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`)).status, 400);
+      assert.equal(
+        (await fetchLocal("/auth/google/callback?code=abc&state=wrong", { headers: { Cookie: loginCookie } })).status,
+        400,
+      );
+      assert.equal(
+        (
+          await fetchLocal(`/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`, {
+            headers: { Cookie: `${loginCookie}tampered` },
+          })
+        ).status,
+        400,
+      );
+
+      // Provider error query parameter returns 400 and clears login cookie.
+      const errRes = await fetchLocal("/auth/google/callback?error=access_denied", {
+        headers: { Cookie: loginCookie },
+      });
+      assert.equal(errRes.status, 400);
+      assert.match(errRes.headers.getSetCookie().join(";"), /__Host-fivenines_google_login=;/);
+
+      // Valid callback redirects to "/" (not //evil.com/phish), sets session cookie, caches Gmail token, and uses fetch timeout.
+      const okEvil = await fetchLocal(`/auth/google/callback?code=abc&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: loginCookie },
+      });
+      assert.equal(okEvil.status, 302);
+      assert.equal(okEvil.headers.get("location"), "/");
+      assert.equal(tokenFetchSignalPresent, true);
+      assert.match(okEvil.headers.getSetCookie().join(";"), /__Host-fivenines_google_login=;/);
+      const sessionCookie = okEvil.headers
+        .getSetCookie()
+        .find((c) => c.startsWith(`${COOKIE_NAME}=`))!
+        .split(";")[0];
+      assert.equal(getStaffGmailAccessToken("chriss@primarycompanies.com"), "ya29.test-gmail-token");
+
+      // Valid local returnTo is preserved after callback.
+      const startLocal = await fetchLocal("/auth/google?returnTo=%2Floads%3Ftab%3Dopen");
+      const localState = new URL(startLocal.headers.get("location")!).searchParams.get("state")!;
+      const localLoginCookie = startLocal.headers.getSetCookie()[0].split(";")[0];
+      const okLocal = await fetchLocal(`/auth/google/callback?code=abc&state=${encodeURIComponent(localState)}`, {
+        headers: { Cookie: localLoginCookie },
+      });
+      assert.equal(okLocal.status, 302);
+      assert.equal(okLocal.headers.get("location"), "/loads?tab=open");
+
+      // Logout clears the session cookie and deletes the cached Gmail access token.
+      setStaffGmailAccessToken("chriss@primarycompanies.com", "ya29.logout-check", 3600);
+      const logoutRes = await fetchLocal("/auth/logout", {
+        method: "POST",
+        headers: { Cookie: sessionCookie },
+      });
+      assert.equal(logoutRes.status, 200);
+      assert.deepEqual(await logoutRes.json(), { ok: true });
+      assert.equal(getStaffGmailAccessToken("chriss@primarycompanies.com"), null);
     });
   } finally {
     globalThis.fetch = realFetch;

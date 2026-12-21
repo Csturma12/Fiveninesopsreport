@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LoadEntry } from "@shared/load-entry";
 import type { CrucialEmailItem, OpsShipment } from "@shared/tai-webhook-schema";
 import {
@@ -33,6 +33,8 @@ interface InboxStreamViewProps {
 
 type InboxFilterTab = "all" | "crucial" | "matched";
 
+const PROD_INGEST_ORIGIN = "https://fivenines-gbots.fly.dev";
+
 export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   crucialEmails,
   shipments,
@@ -56,13 +58,16 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   const [reviewRate, setReviewRate] = useState<Record<string, number>>({});
   const [reviewNote, setReviewNote] = useState<Record<string, string>>({});
 
+  const apiCtxRef = useRef(apiCtx);
+  apiCtxRef.current = apiCtx;
+
   const fetchServerInbox = useCallback(async () => {
     try {
       const { ok, data } = await panelFetchJson<{
         ok?: boolean;
         items?: LiveCrucialEmail[];
         emails?: LiveCrucialEmail[];
-      }>("/api/inbox", { method: "GET" }, apiCtx);
+      }>("/api/inbox", { method: "GET" }, apiCtxRef.current);
       const rows = data.items || data.emails;
       if (ok && Array.isArray(rows)) {
         setServerItems(rows);
@@ -70,37 +75,70 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
     } catch {
       // Keep prop-based fallback
     }
-  }, [apiCtx]);
+  }, []);
 
   useEffect(() => {
     void fetchServerInbox();
-  }, [fetchServerInbox, crucialEmails]);
+  }, [fetchServerInbox]);
 
   const handleSyncActiveGmailInbox = async () => {
     setSyncing(true);
     try {
       const cap = await captureGmailInbox();
-      if (cap.ok && cap.items.length > 0) {
-        // Also ensure /api/inbox/ingest receives items when running same-origin
-        await panelFetchJson(
-          "/api/inbox/ingest",
-          {
-            method: "POST",
-            body: JSON.stringify({ items: cap.items }),
-          },
-          apiCtx,
-        ).catch(() => {});
+      if (cap.items.length > 0) {
+        // background.js already ingests to fivenines-gbots.fly.dev on captureInbox;
+        // only POST same-origin on manual sync when background ingest didn't confirm success
+        // or when running on a non-production origin.
+        const alreadyIngested =
+          cap.ingestOk === true &&
+          typeof window !== "undefined" &&
+          window.location.origin === PROD_INGEST_ORIGIN;
+
+        let ingestOk = alreadyIngested;
+        let ingestError: string | undefined;
+
+        if (!alreadyIngested) {
+          try {
+            const ingestRes = await panelFetchJson<{ ok?: boolean; message?: string; error?: string }>(
+              "/api/inbox/ingest",
+              {
+                method: "POST",
+                body: JSON.stringify({ items: cap.items }),
+              },
+              apiCtx,
+            );
+            ingestOk = ingestRes.ok && ingestRes.data.ok !== false;
+            if (!ingestOk) {
+              ingestError =
+                ingestRes.data.message ||
+                ingestRes.data.error ||
+                cap.error ||
+                "Failed to ingest captured Gmail threads.";
+            }
+          } catch (err) {
+            ingestOk = false;
+            ingestError = err instanceof Error ? err.message : "Network error ingesting Gmail threads.";
+          }
+        }
+
         await Promise.all([fetchServerInbox(), onRefreshBootstrap()]);
-        onToast(`Synced ${cap.items.length} Gmail thread(s) from active inbox!`);
+        if (!ingestOk) {
+          onToast(ingestError || cap.error || "Captured Gmail rows, but server ingest failed.", "error");
+        } else {
+          onToast(`Synced ${cap.items.length} Gmail thread(s) from active inbox!`);
+        }
       } else {
         await Promise.all([fetchServerInbox(), onRefreshBootstrap()]);
+        const failed = !cap.outsideIframe && (!cap.ok || cap.ingestOk === false);
         onToast(
           cap.outsideIframe
             ? "Refreshed live server Gmail & AP stream."
-            : cap.error || "Refreshed inbox stream.",
-          cap.ok || cap.outsideIframe ? "ok" : "error",
+            : cap.error || (failed ? "Failed to sync Gmail inbox." : "Refreshed inbox stream."),
+          failed ? "error" : "ok",
         );
       }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to sync Gmail inbox.", "error");
     } finally {
       setSyncing(false);
     }
@@ -159,9 +197,10 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
         onToast(data.summary || `Extracted "${em.subject}" into Load Builder`);
         onNavigate("build-load");
       } else {
-        onToast(data.message || "Opened Load Builder for tender entry", "error");
-        onNavigate("build-load");
+        onToast(data.message || "Could not extract email into Load Builder.", "error");
       }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Network error extracting email.", "error");
     } finally {
       setExtractingId(null);
     }
@@ -213,6 +252,8 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
         applied ? "ok" : "error",
       );
       await Promise.all([fetchServerInbox(), onRefreshBootstrap()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to apply update from "${em.subject}".`, "error");
     } finally {
       setExtractingId(null);
     }

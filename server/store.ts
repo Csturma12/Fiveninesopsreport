@@ -1153,6 +1153,13 @@ class OpsStore {
   knownShipmentCustomerNames = new Set<string>();
   webhookLogs: WebhookEventLog[] = [];
 
+  pushWebhookLog(entry: WebhookEventLog): void {
+    this.webhookLogs.unshift(entry);
+    if (this.webhookLogs.length > 200) {
+      this.webhookLogs.length = 200;
+    }
+  }
+
   supabaseClient: SupabaseClient | null = null;
   supabaseConnected = false;
   supabaseError: string | null = null;
@@ -1685,12 +1692,16 @@ class OpsStore {
           sb
             .from("shipments")
             .select("status,sell,buy,ship_date,delivery_date,customer_name")
+            .not("customer_name", "ilike", "%quality sausage%")
+            .not("customer_name", "ilike", "%qualitysausage%")
             .gte("ship_date", thirtyDaysAgo)
             .not("status", "ilike", "Cancel%")
             .limit(3000),
           sb
             .from("shipments")
             .select("id", { count: "exact", head: true })
+            .not("customer_name", "ilike", "%quality sausage%")
+            .not("customer_name", "ilike", "%qualitysausage%")
             .eq("status", "Delivered")
             .neq("pod_status", "found")
             .eq("pod_document_count", 0),
@@ -2111,7 +2122,9 @@ class OpsStore {
         this.correlateContainerEventsAndNotes(taskNotesByShipment);
         this.filterCrmLeadsAgainstCustomers();
       } catch (err) {
-        this.supabaseConnected = false;
+        if (!this.supabaseConnected) {
+          this.supabaseConnected = false;
+        }
         this.supabaseError = err instanceof Error ? err.message : String(err);
         console.warn("[store] Supabase hydration error:", this.supabaseError);
       } finally {
@@ -2138,16 +2151,36 @@ class OpsStore {
           "postgres_changes",
           { event: "*", schema: "public", table: "shipments" },
           (payload) => {
+            if (payload.eventType === "DELETE") {
+              const oldRow = payload.old as Record<string, unknown> | undefined;
+              const delId = String(oldRow?.shipment_id || "");
+              if (!delId) return;
+              const before = this.shipments.length;
+              this.shipments = this.shipments.filter((s) => s.id !== delId);
+              if (this.shipments.length !== before) {
+                this.pushWebhookLog({
+                  id: `rt-${Date.now()}`,
+                  timestamp: new Date().toISOString(),
+                  type: "SupabaseRealtime",
+                  shipmentId: delId,
+                  summary: `Live Supabase delete: #${delId}`,
+                });
+                broadcastOpsEvent("shipment_updated", { deletedId: delId });
+              }
+              return;
+            }
             const row = payload.new as Record<string, unknown> | undefined;
             const id = String(row?.shipment_id || "");
             if (!row || !id || this.deletedShipmentIds.has(id)) return;
+            if (isHiddenCustomer(String(row.customer_name || ""))) return;
             const idx = this.shipments.findIndex((s) => s.id === id);
             const updated = mapSupabaseShipmentRow(row, idx >= 0 ? this.shipments[idx] : undefined, this.facilities);
+            if (isHiddenCustomer(updated.customer)) return;
             if (idx >= 0) this.shipments[idx] = updated;
             else this.shipments.unshift(updated);
             if (updated.customer) this.knownShipmentCustomerNames.add(updated.customer);
 
-            this.webhookLogs.unshift({
+            this.pushWebhookLog({
               id: `rt-${Date.now()}`,
               timestamp: new Date().toISOString(),
               type: "SupabaseRealtime",
@@ -2212,7 +2245,7 @@ class OpsStore {
       const directory = (statusLower: string, countOnly = false) => {
         let q = dispatchDirectory(sb, countOnly);
 
-        if (pickupDate) {
+        if (pickupDate && /^\d{4}-\d{2}-\d{2}$/.test(pickupDate)) {
           q = stopDateIds.length
             ? q.or(`ship_date.eq.${pickupDate},and(ship_date.is.null,shipment_id.in.(${stopDateIds.join(",")}))`)
             : q.eq("ship_date", pickupDate);
@@ -2222,7 +2255,7 @@ class OpsStore {
         }
 
         if (search) {
-          const cleanQ = search.replace(/[,%()'"\\]/g, " ").trim();
+          const cleanQ = search.replace(/[,%()'"\\*]/g, " ").trim();
           if (cleanQ) {
             q = q.or(
               [
@@ -2255,7 +2288,9 @@ class OpsStore {
           } else if (statusLower === "dispatched") {
             q = q.eq("status", "Dispatched");
           } else if (statusLower === "in transit" || statusLower === "in_transit") {
-            q = q.or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
+            q = q
+              .in("status", ["Committed", "Dispatched", "In Transit", "Quote"])
+              .or("status.eq.In Transit,tai_raw_status.ilike.%In Transit%,tai_raw_status.ilike.%Out for Delivery%");
           } else if (statusLower === "delivered" || statusLower === "complete") {
             q = q.in("status", ["Delivered", "Complete"]);
           } else if (statusLower === "cancelled" || statusLower === "canceled") {
@@ -2602,9 +2637,20 @@ class OpsStore {
   ): CrmLeadItem | null {
     const idx = this.crmLeads.findIndex((l) => l.id === id);
     if (idx < 0) return null;
+    const prevLead = this.crmLeads[idx];
     const updated: CrmLeadItem = {
-      ...this.crmLeads[idx],
-      ...patch,
+      ...prevLead,
+      ...(patch.company !== undefined ? { company: patch.company } : {}),
+      ...(patch.contact !== undefined ? { contact: patch.contact } : {}),
+      ...(patch.email !== undefined ? { email: patch.email } : {}),
+      ...(patch.phone !== undefined ? { phone: patch.phone } : {}),
+      ...(patch.location !== undefined ? { location: patch.location } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.owner !== undefined ? { owner: patch.owner } : {}),
+      ...(patch.followUp !== undefined ? { followUp: patch.followUp } : {}),
+      ...(patch.evidence !== undefined ? { evidence: patch.evidence } : {}),
+      ...(patch.estimatedLanes !== undefined ? { estimatedLanes: patch.estimatedLanes } : {}),
+      ...(patch.pushedToVercelCrm !== undefined ? { pushedToVercelCrm: patch.pushedToVercelCrm } : {}),
       updatedAt: new Date().toISOString(),
     };
     this.crmLeads[idx] = updated;

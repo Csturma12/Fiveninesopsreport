@@ -25,10 +25,28 @@ export function sameContainerNumber(a?: string | null, b?: string | null): boole
   return Boolean(ca && cb && ca === cb);
 }
 
+function isValidIso6346CheckDigit(compact: string): boolean {
+  if (!/^[A-Z]{3}[UJZ]\d{7}$/.test(compact)) return false;
+  let sum = 0;
+  for (let i = 0; i < 10; i++) {
+    let val: number;
+    if (i < 4) {
+      const code = compact.charCodeAt(i) - 55;
+      val = code + Math.floor((code - 1) / 10);
+    } else {
+      val = compact.charCodeAt(i) - 48;
+    }
+    sum += val * (1 << i);
+  }
+  return (sum % 11) % 10 === compact.charCodeAt(10) - 48;
+}
+
 export function extractContainerNumbers(text: string): string[] {
   const found = new Set<string>();
   const src = String(text || "");
   for (const match of src.matchAll(CONTAINER_REGEX)) {
+    const compact = `${match[1].toUpperCase()}${match[2]}${match[3]}`;
+    if (!isValidIso6346CheckDigit(compact)) continue;
     const canonical = `${match[1].toUpperCase()}${match[2]}-${match[3]}`;
     found.add(canonical);
   }
@@ -79,15 +97,25 @@ export function synthesizeContainerExceptionNote(texts: Array<string | null | un
     return { hasTonu: false, hasEquipmentIssue: false, hasHoldOrDemurrage: false, note: null };
   }
 
-  const hasTonu = /\btonu\b|truck\s+order\s+not\s+used|carrier\s+confirmation\s+tonu/i.test(combined);
-  const hasForklift = /forklift/i.test(combined);
-  const hasEquipmentIssue =
-    hasForklift ||
-    /crane|went\s+down|Down\b|broke\s+down|waiting\s+(?:on|for).*repair|repaired|did\s*n['o]?t\s+pick\s*up|unable\s+to\s+(?:load|pick\s*up)/i.test(
-      combined,
+  const normalized = combined.replace(/[\u2018\u2019]/g, "'");
+  const tonuCheckText = normalized.replace(
+    /\b(?:no|not(?:\s+a)?|without(?:\s+a)?|zero)\s+tonu\b|\btonu\s+(?:was\s+)?(?:waived|not\s+applicable|n\/a|avoided)\b/gi,
+    "",
+  );
+  const hasTonu = /\btonu\b|truck\s+order\s+not\s+used|carrier\s+confirmation\s+tonu/i.test(tonuCheckText);
+  const hasForkliftMention = /\bforklift\b/i.test(normalized);
+  const hasForklift =
+    hasForkliftMention &&
+    /\b(?:went\s+down|broke\s+down|broken|is\s+down|down\s+for\s+repair|waiting\s+(?:on|for)[^.\n]{0,40}\brepair(?:ed|s)?|out\s+of\s+(?:service|order)|malfunction)\b/i.test(
+      normalized,
     );
+  const hasOtherEquipmentIssue =
+    /\b(?:went\s+down|broke\s+down|broken\s+down|crane\s+(?:is\s+down|went\s+down|broke\s+down|issue|delay)|waiting\s+(?:on|for)[^.\n]{0,40}\brepair(?:ed|s)?|did(?:n't|\s+not)\s+pick\s*up|unable\s+to\s+(?:load|pick\s*up))\b/i.test(
+      normalized,
+    );
+  const hasEquipmentIssue = hasForklift || hasOtherEquipmentIssue;
   const hasHoldOrDemurrage =
-    /customs\s+hold|freight\s+hold|demurrage|per\s+diem|last\s+free\s+day|\blfd\b|detention/i.test(combined);
+    /customs\s+hold|freight\s+hold|demurrage|per\s+diem|last\s+free\s+day|\blfd\b|detention/i.test(normalized);
 
   if (hasTonu && hasEquipmentIssue) {
     const detail = hasForklift

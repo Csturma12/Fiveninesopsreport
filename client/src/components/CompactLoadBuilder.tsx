@@ -30,7 +30,7 @@ interface CompactLoadBuilderProps {
   customers: CustomerOption[];
   carriers: CarrierOption[];
   onBooked: (createdIds: string[], msg: string) => void;
-  onToast: (msg: string) => void;
+  onToast: (msg: string, kind?: "ok" | "error") => void;
   onExtractSampleTender?: () => void;
   onFacilitySaved?: () => Promise<void> | void;
   onOpenBolGenerator?: () => void;
@@ -141,6 +141,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
     candidates: [],
   });
   const mapsSearchSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
   const [showItemDims, setShowItemDims] = useState<boolean>(false);
   const [showAccessorialPicker, setShowAccessorialPicker] = useState<boolean>(false);
   const [accQuery, setAccQuery] = useState<string>("");
@@ -149,11 +150,25 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
   const [showJsonPreview, setShowJsonPreview] = useState<boolean>(false);
   const [showConfirmModal, setShowConfirmModal] = useState<boolean>(false);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewCtx, setPreviewCtx] = useState<TaiPreviewModalContext | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<DuplicateBookingWarning | null>(null);
   const [bookingAlert, setBookingAlert] = useState<string | null>(null);
   const [duplicateCount, setDuplicateCount] = useState<number>(1);
   const [submitting, setSubmitting] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!showConfirmModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        previewSeqRef.current += 1;
+        setShowConfirmModal(false);
+        setDuplicateWarning(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showConfirmModal, submitting]);
 
   const issues = useMemo(() => validateTaiLoadEntry(entry), [entry]);
   const totals = useMemo(() => loadEntryTotals(entry), [entry]);
@@ -304,7 +319,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
       contactName: "",
       phone: "",
       instructions: "",
-      readyDate: entry.stops[entry.stops.length - 1]?.readyDate || "2026-11-17",
+      readyDate: entry.stops[entry.stops.length - 1]?.readyDate || new Date().toISOString().slice(0, 10),
       timeOpen: "08:00",
       timeClose: "15:00",
       appointmentRequired: false,
@@ -400,7 +415,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
   const saveStopToAddressBook = async (idx: number) => {
     const st = entry.stops[idx];
     if (!st || !st.companyName.trim() || !st.city.trim() || !st.state.trim() || !st.zipCode.trim()) {
-      onToast("Enter stop company, city, state, and 5-digit ZIP before saving to Address Book.");
+      onToast("Enter stop company, city, state, and 5-digit ZIP before saving to Address Book.", "error");
       return;
     }
     setSavingStopIdx(idx);
@@ -424,21 +439,23 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
       });
       const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
       if (!res.ok || out.ok === false) {
-        onToast(out.message || "Could not save stop to Address Book.");
+        onToast(out.message || "Could not save stop to Address Book.", "error");
         return;
       }
       updateStop(idx, { savedFacilityMatched: true });
       await onFacilitySaved?.();
       onToast(out.message || `Saved ${st.companyName} (${st.city}, ${st.state}) to Address Book!`);
     } catch {
-      onToast("Network error saving stop to Address Book.");
+      onToast("Network error saving stop to Address Book.", "error");
     } finally {
       setSavingStopIdx(null);
     }
   };
 
   const fetchTaiPreview = async (targetEntry: LoadEntry) => {
+    const seq = ++previewSeqRef.current;
     setPreviewLoading(true);
+    setPreviewError(null);
     try {
       const res = await fetch("/api/loads/preview", {
         method: "POST",
@@ -448,35 +465,51 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        message?: string;
         previewToken?: string;
         context?: {
           customerId?: number | string | null;
           carrierMasterId?: number | string | null;
         };
       };
+      if (seq !== previewSeqRef.current) return;
+      if (!res.ok || data.ok === false) {
+        setPreviewCtx({
+          previewToken: "",
+          customerId: targetEntry.customer.taiOrganizationId || null,
+          carrierMasterId: null,
+        });
+        setPreviewError(data.message || `Preview failed (HTTP ${res.status})`);
+        return;
+      }
       setPreviewCtx({
         previewToken: String(data.previewToken || ""),
         customerId: data.context?.customerId ?? (targetEntry.customer.taiOrganizationId || null),
         carrierMasterId: data.context?.carrierMasterId ?? null,
       });
     } catch {
+      if (seq !== previewSeqRef.current) return;
       setPreviewCtx({
         previewToken: "",
         customerId: targetEntry.customer.taiOrganizationId || null,
         carrierMasterId: null,
       });
+      setPreviewError("Network error while generating TAI booking preview.");
     } finally {
-      setPreviewLoading(false);
+      if (seq === previewSeqRef.current) {
+        setPreviewLoading(false);
+      }
     }
   };
 
   const requestTaiBookingConfirm = () => {
     if (issues.length > 0) {
-      onToast(`Complete required TAI field: ${issues[0].message}`);
+      onToast(`Complete required TAI field: ${issues[0].message}`, "error");
       return;
     }
     setDuplicateWarning(null);
     setBookingAlert(null);
+    setPreviewError(null);
     setShowConfirmModal(true);
     void fetchTaiPreview(entry);
   };
@@ -550,7 +583,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
       if (!res.ok || !data.ok) {
         const errMsg = data.message || "TAI validation blocked booking";
         setBookingAlert(errMsg);
-        onToast(errMsg);
+        onToast(errMsg, "error");
       } else {
         const ids =
           Array.isArray(data.createdIds) && data.createdIds.length > 0
@@ -563,12 +596,19 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
         setBookingAlert(null);
         onBooked(ids, data.message || `Created load #${ids.join(", #")} in TAI`);
       }
+    } catch (err) {
+      const errMsg = `Network error while booking load in TAI: ${err instanceof Error ? err.message : String(err)}`;
+      setBookingAlert(errMsg);
+      onToast(errMsg, "error");
     } finally {
       setSubmitting(false);
     }
   };
 
   const trailerChoices = Array.from(new Set([...COMMON_TRAILERS, ...TAI_CREATE_TRAILER_TYPES]));
+  const matchedCustomer = customers.find(
+    (c) => c.name.trim().toLowerCase() === entry.customer.name.trim().toLowerCase(),
+  );
 
   return (
     <div className={compact ? "space-y-2.5" : "space-y-3.5"}>
@@ -609,21 +649,28 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
           </span>
           <button
             type="button"
+            disabled={!entry.customer.taiOrganizationId && !matchedCustomer?.taiOrgId}
             onClick={() =>
               onChange({
                 ...entry,
                 customer: {
                   ...entry.customer,
-                  taiOrganizationId: entry.customer.taiOrganizationId ? "" : "698049",
+                  taiOrganizationId: entry.customer.taiOrganizationId ? "" : matchedCustomer?.taiOrgId || "",
                 },
               })
             }
-            className="font-mono text-[10px] px-1.5 py-0.5 rounded"
+            className="font-mono text-[10px] px-1.5 py-0.5 rounded disabled:opacity-80"
             style={{
               background: entry.customer.taiOrganizationId ? "var(--pf-primary-dim)" : "var(--pf-surface-raised)",
               color: entry.customer.taiOrganizationId ? "var(--pf-primary)" : "var(--pf-text-muted)",
             }}
-            title="Toggle TAI Organization ID link (unlinked customers still register in TAI)"
+            title={
+              entry.customer.taiOrganizationId
+                ? "Click to unlink TAI Organization ID"
+                : matchedCustomer?.taiOrgId
+                ? `Click to link ${matchedCustomer.name} (TAI Org #${matchedCustomer.taiOrgId})`
+                : "No TAI Org ID match — unlinked customers still register in TAI"
+            }
           >
             {entry.customer.taiOrganizationId ? `TAI Org #${entry.customer.taiOrganizationId}` : "Unlinked OK"}
           </button>
@@ -639,13 +686,13 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               value={entry.customer.name}
               onChange={(e) => {
                 const val = e.target.value;
-                const match = customers.find((c) => c.name.toLowerCase() === val.toLowerCase());
+                const match = customers.find((c) => c.name.trim().toLowerCase() === val.trim().toLowerCase());
                 onChange({
                   ...entry,
                   customer: {
                     ...entry.customer,
                     name: val,
-                    taiOrganizationId: match ? match.taiOrgId : entry.customer.taiOrganizationId,
+                    taiOrganizationId: match ? match.taiOrgId : "",
                   },
                 });
               }}
@@ -1190,6 +1237,9 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                   className="pf-input !w-[82px] shrink-0"
                   title="TAI Packaging Type"
                 >
+                  {it.packagingType && !TAI_CREATE_PACKAGING_TYPES.slice(0, 14).includes(it.packagingType as (typeof TAI_CREATE_PACKAGING_TYPES)[number]) && (
+                    <option value={it.packagingType}>{it.packagingType}</option>
+                  )}
                   {TAI_CREATE_PACKAGING_TYPES.slice(0, 14).map((p) => (
                     <option key={p} value={p}>
                       {p}
@@ -1362,6 +1412,9 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               onChange={(e) => onChange({ ...entry, equipment: { ...entry.equipment, trailerType: e.target.value } })}
               className="pf-input font-semibold"
             >
+              {entry.equipment.trailerType && !trailerChoices.includes(entry.equipment.trailerType) && (
+                <option value={entry.equipment.trailerType}>{entry.equipment.trailerType}</option>
+              )}
               {trailerChoices.map((eq) => (
                 <option key={eq} value={eq}>
                   {eq}
@@ -1670,7 +1723,11 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                         carrier: { name: c.name, scac: c.scac, mcNumber: c.mc, serviceLevel: "Normal" },
                         pricing: { ...entry.pricing, linehaulBuy: c.avgBuy || entry.pricing.linehaulBuy },
                       });
-                      onToast(`Prefilled ${c.name} ($${(c.avgBuy || 2350).toLocaleString()} avg buy)`);
+                      onToast(
+                        c.avgBuy
+                          ? `Prefilled ${c.name} ($${c.avgBuy.toLocaleString()} avg buy)`
+                          : `Prefilled ${c.name}`,
+                      );
                     }}
                     className="p-1.5 rounded text-left text-[11px]"
                     style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
@@ -1763,7 +1820,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
             onClick={() => setShowMoreMenu(!showMoreMenu)}
             className="px-2.5 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1"
             style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
-            title="BOL Only, Customer Quote, PDF RateCon & TAI API Preview"
+            title="BOL Only, Customer Quote, and TAI API Preview"
           >
             <FileText size={13} />
             {!compact && <span>Docs &amp; JSON</span>}
@@ -1772,7 +1829,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
 
         {showMoreMenu && (
           <div
-            className="absolute right-2 bottom-12 w-56 rounded-xl p-1.5 shadow-xl z-20 space-y-1 text-xs"
+            className="absolute right-2 bottom-12 w-60 rounded-xl p-1.5 shadow-xl z-20 space-y-1 text-xs"
             style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
           >
             <button
@@ -1782,7 +1839,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                 if (onOpenBolGenerator) {
                   onOpenBolGenerator();
                 } else {
-                  onToast(`Generated standalone BOL PDF (${entry.items.length} commodity lines) — no TAI booking sent.`);
+                  onToast("Open the Toolkit panel to generate a standalone BOL.", "error");
                 }
               }}
               className="w-full text-left px-2.5 py-1.5 rounded hover:opacity-90"
@@ -1797,7 +1854,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                 if (onOpenQuoteBuilder) {
                   onOpenQuoteBuilder();
                 } else {
-                  onToast(`Generated Formal Customer Quote ($${totals.totalSell.toLocaleString()}) for ${entry.customer.name || "Customer"}.`);
+                  onToast("Open the Toolkit panel to build a formal customer quote.", "error");
                 }
               }}
               className="w-full text-left px-2.5 py-1.5 rounded hover:opacity-90"
@@ -1807,14 +1864,12 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setShowMoreMenu(false);
-                onToast(`Generated PDF RateCon Sheet for PO #${entry.references.customerPO || "TBD"}.`);
-              }}
-              className="w-full text-left px-2.5 py-1.5 rounded hover:opacity-90"
-              style={{ background: "var(--pf-surface)" }}
+              disabled
+              title="Rate Confirmations are generated from saved loads in Unified Dispatch."
+              className="w-full text-left px-2.5 py-1.5 rounded opacity-55 cursor-not-allowed"
+              style={{ background: "var(--pf-surface)", color: "var(--pf-text-muted)" }}
             >
-              📄 PDF RateCon Sheet
+              📄 PDF RateCon (save load first)
             </button>
             <button
               type="button"
@@ -1844,9 +1899,18 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-3"
           style={{ background: "rgba(9, 12, 18, 0.82)" }}
-          onClick={() => !submitting && setShowConfirmModal(false)}
+          onClick={() => {
+            if (!submitting) {
+              previewSeqRef.current += 1;
+              setShowConfirmModal(false);
+              setDuplicateWarning(null);
+            }
+          }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm TAI load booking"
             className="w-full max-w-md rounded-2xl p-4 space-y-3 shadow-2xl text-xs max-h-[90vh] overflow-y-auto pf-scroll"
             style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)", color: "var(--pf-text)" }}
             onClick={(e) => e.stopPropagation()}
@@ -1862,8 +1926,13 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               <button
                 type="button"
                 disabled={submitting}
-                onClick={() => setShowConfirmModal(false)}
-                className="p-1 rounded"
+                aria-label="Close booking confirmation dialog"
+                onClick={() => {
+                  previewSeqRef.current += 1;
+                  setShowConfirmModal(false);
+                  setDuplicateWarning(null);
+                }}
+                className="p-1 rounded disabled:opacity-45"
                 style={{ color: "var(--pf-text-muted)" }}
               >
                 <X size={14} />
@@ -1897,14 +1966,29 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span style={{ color: "var(--pf-text-muted)" }}>Preview Lock Token:</span>
-                <span style={{ color: previewCtx?.previewToken ? "var(--pf-primary)" : "var(--pf-text-subtle)" }}>
+                <span
+                  style={{
+                    color: previewError
+                      ? "var(--pf-danger)"
+                      : previewCtx?.previewToken
+                      ? "var(--pf-primary)"
+                      : "var(--pf-text-subtle)",
+                  }}
+                >
                   {previewLoading
                     ? "Computing SHA-256…"
+                    : previewError
+                    ? "⚠ Preview unavailable"
                     : previewCtx?.previewToken
                     ? `✓ ${previewCtx.previewToken.slice(0, 14)}…`
-                    : "Sandbox Ready"}
+                    : "No token returned"}
                 </span>
               </div>
+              {previewError && (
+                <div role="alert" className="text-[10.5px] font-sans pt-1" style={{ color: "var(--pf-danger)" }}>
+                  {previewError}
+                </div>
+              )}
             </div>
 
             {/* Explicit HTTP 409 Duplicate Load Warning Banner */}
@@ -2040,6 +2124,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                 type="button"
                 disabled={submitting}
                 onClick={() => {
+                  previewSeqRef.current += 1;
                   setShowConfirmModal(false);
                   setDuplicateWarning(null);
                 }}
@@ -2048,6 +2133,18 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               >
                 Cancel
               </button>
+
+              {previewError && !duplicateWarning && (
+                <button
+                  type="button"
+                  disabled={previewLoading || submitting}
+                  onClick={() => void fetchTaiPreview(entry)}
+                  className="px-3 py-1.5 rounded-xl font-semibold"
+                  style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-warning)", color: "var(--pf-warning)" }}
+                >
+                  Retry Preview
+                </button>
+              )}
 
               {duplicateWarning ? (
                 <button
@@ -2063,9 +2160,9 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
               ) : (
                 <button
                   type="button"
-                  disabled={submitting || previewLoading}
+                  disabled={submitting || previewLoading || Boolean(previewError)}
                   onClick={() => void executeTaiBooking(false)}
-                  className="px-4 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5"
+                  className="px-4 py-1.5 rounded-xl font-bold inline-flex items-center gap-1.5 disabled:opacity-45"
                   style={{ background: "var(--pf-primary)", color: "var(--pf-primary-fg)" }}
                 >
                   <Rocket size={12} />

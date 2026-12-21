@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import cookieParser from "cookie-parser";
 import type { Express } from "express";
 import { WorkOS } from "@workos-inc/node";
@@ -38,21 +39,33 @@ export function registerWorkosAuth(
     next();
   });
   app.get("/auth/workos", async (req, res) => {
-    const { url, state, codeVerifier } = await workos.userManagement.getAuthorizationUrlWithPKCE({
-      provider: "authkit",
-      clientId,
-      redirectUri: origin + callback,
-    });
-    res.cookie(flowCookie, {
-      state, codeVerifier, returnTo: localReturnPath(req.query.returnTo, origin), expiresAt: Date.now() + ttl,
-    }, { ...options, signed: true, maxAge: ttl });
-    res.redirect(url);
+    try {
+      const { url, state, codeVerifier } = await workos.userManagement.getAuthorizationUrlWithPKCE({
+        provider: "authkit",
+        clientId,
+        redirectUri: origin + callback,
+      });
+      res.cookie(flowCookie, {
+        state, codeVerifier, returnTo: localReturnPath(req.query.returnTo, origin), expiresAt: Date.now() + ttl,
+      }, { ...options, signed: true, maxAge: ttl });
+      res.redirect(url);
+    } catch {
+      res.status(502).send("Sign-in provider is temporarily unavailable. Please try again.");
+    }
   });
   app.get(callback, async (req, res) => {
     const flow = req.signedCookies[flowCookie];
     res.clearCookie(flowCookie, options);
-    if (!flow || typeof req.query.code !== "string" || typeof req.query.state !== "string" ||
-        req.query.state !== flow.state || typeof flow.codeVerifier !== "string" || !(flow.expiresAt > Date.now())) {
+    const queryState = typeof req.query.state === "string" ? req.query.state : "";
+    const flowState = typeof flow?.state === "string" ? flow.state : "";
+    const queryStateBuf = Buffer.from(queryState);
+    const flowStateBuf = Buffer.from(flowState);
+    const stateMatches =
+      queryStateBuf.length > 0 &&
+      queryStateBuf.length === flowStateBuf.length &&
+      crypto.timingSafeEqual(queryStateBuf, flowStateBuf);
+    if (!flow || typeof req.query.code !== "string" || !stateMatches ||
+        typeof flow.codeVerifier !== "string" || !(flow.expiresAt > Date.now())) {
       res.status(400).send("Sign-in expired or could not be verified. Start sign-in again.");
       return;
     }

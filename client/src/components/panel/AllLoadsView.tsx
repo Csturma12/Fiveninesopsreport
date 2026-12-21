@@ -43,9 +43,13 @@ export const AllLoadsView: React.FC<AllLoadsViewProps> = ({
 
   const effectiveQuery = (localQuery || universalQuery).trim().toLowerCase();
 
+  const visibleShipments = useMemo(
+    () => (shipments as LiveOpsShipment[]).filter((s) => !isHiddenCustomer(s.customer)),
+    [shipments],
+  );
+
   const filtered = useMemo(() => {
-    return (shipments as LiveOpsShipment[]).filter((s) => {
-      if (isHiddenCustomer(s.customer)) return false;
+    return visibleShipments.filter((s) => {
       const isCancelled = s.stage === "Cancelled" || /cancel/i.test(String(s.rawStatus || ""));
       if (stageFilter === "Cancelled") return isCancelled;
       if (stageFilter === "Needs truck" && (isCancelled || Boolean(s.carrier && s.carrier.trim()) || s.stage !== "Needs truck")) {
@@ -80,62 +84,128 @@ export const AllLoadsView: React.FC<AllLoadsViewProps> = ({
         .toLowerCase();
       return hay.includes(effectiveQuery);
     });
-  }, [shipments, stageFilter, equipFilter, effectiveQuery]);
+  }, [visibleShipments, stageFilter, equipFilter, effectiveQuery]);
+
+  const clearInlineDrafts = (id: string) => {
+    setEditSell((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setEditBuy((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setEditPo((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setNoteDrafts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
 
   const handleInlineEditSave = async (s: LiveOpsShipment) => {
-    const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
-      `/api/loads/${encodeURIComponent(s.id)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({
-          sell: editSell[s.id] ?? s.sell,
-          buy: editBuy[s.id] ?? s.buy,
-          po: editPo[s.id] ?? s.po,
-          operationalNote: noteDrafts[s.id] ?? s.operationalNote ?? "",
-          pushToTai: true,
-        }),
-      },
-      apiCtx,
-    );
-    onToast(data.message || `Updated Load #${s.id}`, ok && data.ok !== false ? "ok" : "error");
-    await onRefresh();
+    try {
+      const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        `/api/loads/${encodeURIComponent(s.id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            sell: editSell[s.id] ?? s.sell,
+            buy: editBuy[s.id] ?? s.buy,
+            po: editPo[s.id] ?? s.po,
+            operationalNote: noteDrafts[s.id] ?? s.operationalNote ?? "",
+            pushToTai: true,
+          }),
+        },
+        apiCtx,
+      );
+      const saved = ok && data.ok !== false;
+      onToast(data.message || (saved ? `Updated Load #${s.id}` : `Failed to update Load #${s.id}`), saved ? "ok" : "error");
+      if (saved) {
+        clearInlineDrafts(s.id);
+        await onRefresh();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to update Load #${s.id}`, "error");
+    }
   };
 
   const handleSendRateCon = async (s: LiveOpsShipment) => {
-    const { ok, data } = await panelFetchJson<{ summaryText?: string }>(
-      `/api/loads/${encodeURIComponent(s.id)}/ratecon`,
-      { method: "GET" },
-      apiCtx,
-    );
-    const text =
-      (ok && data.summaryText) ||
-      `CARRIER RATE CONFIRMATION — Load #${s.id}\nCarrier: ${s.carrier || "TBD"}\nLane: ${s.origin} -> ${s.dest}\nCarrier Pay: $${(s.buy || 0).toLocaleString()}`;
-    const replyRes = await insertGmailReply({
-      text,
-      subject: `Rate Confirmation — Load #${s.id}`,
-    });
-    await panelFetchJson(
-      `/api/loads/${encodeURIComponent(s.id)}/ratecon-status`,
-      { method: "PATCH", body: JSON.stringify({ rateconStatus: "Sent" }) },
-      apiCtx,
-    );
-    onToast(replyRes.message);
-    await onRefresh();
+    try {
+      const { ok, data } = await panelFetchJson<{ summaryText?: string }>(
+        `/api/loads/${encodeURIComponent(s.id)}/ratecon`,
+        { method: "GET" },
+        apiCtx,
+      );
+      const text =
+        (ok && data.summaryText) ||
+        `CARRIER RATE CONFIRMATION — Load #${s.id}\nCarrier: ${s.carrier || "TBD"}\nLane: ${s.origin} -> ${s.dest}\nCarrier Pay: $${(s.buy || 0).toLocaleString()}`;
+      const replyRes = await insertGmailReply({
+        text,
+        subject: `Rate Confirmation — Load #${s.id}`,
+      });
+      if (!replyRes.ok) {
+        onToast(replyRes.message || "Could not insert RateCon into Gmail reply.", "error");
+        return;
+      }
+      if (replyRes.mode !== "gmail") {
+        onToast(`${replyRes.message} RateCon status was not marked Sent.`, "ok");
+        return;
+      }
+      const patchRes = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        `/api/loads/${encodeURIComponent(s.id)}/ratecon-status`,
+        { method: "PATCH", body: JSON.stringify({ rateconStatus: "Sent" }) },
+        apiCtx,
+      );
+      if (!patchRes.ok || patchRes.data.ok === false) {
+        onToast(
+          patchRes.data.message || `${replyRes.message}, but failed to mark RateCon status as Sent.`,
+          "error",
+        );
+        return;
+      }
+      onToast(replyRes.message, "ok");
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to send RateCon for #${s.id}`, "error");
+    }
   };
 
   const saveLoadNote = async (s: OpsShipment) => {
     const note = (noteDrafts[s.id] ?? s.operationalNote ?? "").trim();
     if (!note) return;
-    const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
-      `/api/loads/${encodeURIComponent(s.id)}/note`,
-      {
-        method: "POST",
-        body: JSON.stringify({ note, containerNumber: s.containerNumber }),
-      },
-      apiCtx,
-    );
-    onToast(data.message || `Saved note on #${s.id}`, ok && data.ok !== false ? "ok" : "error");
-    await onRefresh();
+    try {
+      const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        `/api/loads/${encodeURIComponent(s.id)}/note`,
+        {
+          method: "POST",
+          body: JSON.stringify({ note, containerNumber: s.containerNumber }),
+        },
+        apiCtx,
+      );
+      const saved = ok && data.ok !== false;
+      onToast(data.message || (saved ? `Saved note on #${s.id}` : `Failed to save note on #${s.id}`), saved ? "ok" : "error");
+      if (saved) {
+        setNoteDrafts((prev) => {
+          const next = { ...prev };
+          delete next[s.id];
+          return next;
+        });
+        await onRefresh();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to save note on #${s.id}`, "error");
+    }
   };
 
   const [syncingInvoices, setSyncingInvoices] = useState<boolean>(false);
@@ -193,7 +263,7 @@ export const AllLoadsView: React.FC<AllLoadsViewProps> = ({
         </div>
         <div className="grid grid-cols-2 gap-1.5">
           <select value={stageFilter} onChange={(e) => setStageFilter(e.target.value)} className="pf-input text-[11px]">
-            <option value="All">Stage: All ({shipments.length})</option>
+            <option value="All">Stage: All ({visibleShipments.length})</option>
             <option value="Needs truck">Needs truck</option>
             <option value="Assigned">Assigned</option>
             <option value="In transit">In transit</option>
@@ -213,7 +283,7 @@ export const AllLoadsView: React.FC<AllLoadsViewProps> = ({
       </div>
 
       <div className="flex items-center justify-between px-0.5 text-[10px] font-mono" style={{ color: "var(--pf-text-muted)" }}>
-        <span>Showing {filtered.length} of {shipments.length} shipments</span>
+        <span>Showing {filtered.length} of {visibleShipments.length} shipments</span>
         <button
           type="button"
           onClick={() => void handleSyncAllInvoices()}

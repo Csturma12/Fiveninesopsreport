@@ -96,37 +96,63 @@ export function isPfdGatewayConfigured(env: NodeJS.ProcessEnv = process.env): bo
   return readPfdGatewayConfig(env).ok;
 }
 
+function decodeApiPathOnce(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Maps the part after `/api/pfd/` to the dashboard path. Returns null for
- * anything that could escape `/api/` (dot segments, encoded slashes, schemes).
+ * anything that could escape `/api/` (dot segments, encoded slashes, schemes,
+ * malformed percent-encoding, or control characters).
  */
 export function upstreamApiPath(rest: string): string | null {
   if (!rest || rest.length > 2048) return null;
-  if (/[\\\r\n\0]/.test(rest)) return null;
+  if (/[\\\x00-\x1f\x7f]/.test(rest)) return null;
   if (/%2f|%5c|%2e/i.test(rest)) return null;
+  const decoded = decodeApiPathOnce(rest);
+  if (decoded === null) return null;
+  if (/[\\\x00-\x1f\x7f]/.test(decoded)) return null;
+  if (/%2f|%5c|%2e/i.test(decoded)) return null;
   const segments = rest.split("/");
+  const decodedSegments = decoded.split("/");
+  if (segments.length !== decodedSegments.length) return null;
   if (segments.some((s) => s === "." || s === ".." || s === "")) return null;
+  if (decodedSegments.some((s) => s === "." || s === ".." || s === "")) return null;
   return `/api/${rest}`;
 }
 
 /**
  * Explicit safety blocklist enforced regardless of PFD_ALLOWED_PATH_PREFIXES.
- * Blocks `/api/auth/*`, `/api/portal/*`, `/api/webhooks/*`, and `/api/outlook/auth-*`.
+ * Blocks `/api/auth/*`, `/api/portal/*`, `/api/webhooks/*`, and `/api/outlook/auth-*`
+ * (including percent-encoded variants such as `outlook/auth%2durl` or `outlook/%61uth-callback`).
  */
 export function isBlockedPfdApiPath(apiPath: string): boolean {
-  const lower = apiPath.toLowerCase();
-  if (PFD_BLOCKED_PATH_PREFIXES.some((blocked) => lower === blocked || lower.startsWith(`${blocked}/`))) {
-    return true;
-  }
-  if (lower.startsWith("/api/outlook/auth-")) {
-    return true;
+  const decoded = decodeApiPathOnce(apiPath);
+  if (decoded === null) return true;
+  for (const lower of new Set([apiPath.toLowerCase(), decoded.toLowerCase()])) {
+    if (PFD_BLOCKED_PATH_PREFIXES.some((blocked) => lower === blocked || lower.startsWith(`${blocked}/`))) {
+      return true;
+    }
+    if (lower.startsWith("/api/outlook/auth-")) {
+      return true;
+    }
   }
   return false;
 }
 
 export function isKnownPfdApiPath(apiPath: string): boolean {
-  if (isBlockedPfdApiPath(apiPath)) return false;
-  return PFD_ALLOWED_PATH_PREFIXES.some((prefix) => apiPath === prefix || apiPath.startsWith(`${prefix}/`));
+  const decoded = decodeApiPathOnce(apiPath);
+  if (decoded === null) return false;
+  if (isBlockedPfdApiPath(apiPath) || isBlockedPfdApiPath(decoded)) return false;
+  return PFD_ALLOWED_PATH_PREFIXES.some(
+    (prefix) =>
+      (apiPath === prefix || apiPath.startsWith(`${prefix}/`)) &&
+      (decoded === prefix || decoded.startsWith(`${prefix}/`)),
+  );
 }
 
 function forwardableIdentity(req: Request): { email: string; name: string } | null {
@@ -264,6 +290,14 @@ export function registerPfdGateway(app: Express, options: RegisterPfdGatewayOpti
       return;
     }
 
+    if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) {
+      // Never bounce the browser to the dashboard's own sign-in pages.
+      clearTimeout(timer);
+      void upstream.body?.cancel().catch(() => {});
+      res.status(502).json({ ok: false, message: "Dashboard redirected the gateway request; check PFD_GATEWAY_TOKEN." });
+      return;
+    }
+
     // The deadline bounds the wait for response headers. A confirmed event
     // stream is long-lived by design, so it is released only once it arrives.
     if (String(upstream.headers.get("content-type") || "").includes("text/event-stream")) clearTimeout(timer);
@@ -273,27 +307,31 @@ export function registerPfdGateway(app: Express, options: RegisterPfdGatewayOpti
       const value = upstream.headers.get(name);
       if (value) res.setHeader(name, value);
     }
-    if (upstream.status >= 300 && upstream.status < 400 && upstream.status !== 304) {
-      // Never bounce the browser to the dashboard's own sign-in pages.
-      clearTimeout(timer);
-      res.status(502).json({ ok: false, message: "Dashboard redirected the gateway request; check PFD_GATEWAY_TOKEN." });
-      return;
-    }
     if (!upstream.body || method === "HEAD" || upstream.status === 304) {
       clearTimeout(timer);
+      void upstream.body?.cancel().catch(() => {});
       res.end();
       return;
     }
     try {
       const stream = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream);
+      const onClose = () => {
+        if (!res.writableFinished) stream.destroy();
+      };
+      res.once("close", onClose);
       stream.on("error", () => {
         clearTimeout(timer);
+        res.off("close", onClose);
         res.destroy();
       });
-      stream.on("end", () => clearTimeout(timer));
+      stream.on("end", () => {
+        clearTimeout(timer);
+        res.off("close", onClose);
+      });
       stream.pipe(res);
     } catch {
       clearTimeout(timer);
+      void upstream.body?.cancel().catch(() => {});
       res.end();
     }
   });

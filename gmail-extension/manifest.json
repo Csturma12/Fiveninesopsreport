@@ -5,7 +5,6 @@
   "description": "Keyless MV3 Gmail side-panel shell for Primary Freight / Five Nines Operations with Gmail thread & attachment capture, reply insertion, and hosted toolkit deep-linking.",
   "permissions": [
     "sidePanel",
-    "activeTab",
     "scripting",
     "tabs",
     "storage"

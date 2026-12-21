@@ -40,7 +40,7 @@ export function isAllowedOwnerEmail(email: unknown, envAllowlist?: string): bool
       : undefined;
 
   const trimmed = String(rawList || "").trim();
-  if (trimmed === "*") return true;
+  if (trimmed === "*") return Boolean(staffEmailDomain(normalized));
 
   const extras = trimmed
     ? trimmed

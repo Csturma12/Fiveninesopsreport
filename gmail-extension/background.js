@@ -170,9 +170,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const items = Array.isArray(res.payload?.items) ? res.payload.items : [];
       const ingestRes = await postInboxIngest(items);
       sendResponse({
-        ok: true,
-        ingested: ingestRes.ingested ?? items.length,
-        ingestOk: ingestRes.ok,
+        ok: Boolean(ingestRes.ok),
+        ingested: ingestRes.ok ? (ingestRes.ingested ?? items.length) : 0,
+        ingestOk: Boolean(ingestRes.ok),
+        ...(ingestRes.status ? { status: ingestRes.status } : {}),
+        ...(!ingestRes.ok ? { error: ingestRes.error || "Failed to sync Gmail inbox to Five Nines." } : {}),
         payload: { items },
       });
     })().catch((err) => {

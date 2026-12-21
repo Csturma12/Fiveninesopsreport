@@ -9,7 +9,13 @@ import { CompactLoadBuilder } from "./components/CompactLoadBuilder";
 import { UnifiedDispatchView } from "./components/UnifiedDispatchView";
 import { GmailToolkitPanel } from "./components/GmailToolkitPanel";
 import { captureGmailInbox, openEmailInGmail } from "./components/panel/extensionBridge";
-import { isStandalonePanelLocation, type LiveCrucialEmail } from "./components/panel/panelTypes";
+import {
+  buildExistingCustomerSet,
+  isKnownExistingCustomer,
+  isStandalonePanelLocation,
+  type LiveCrucialEmail,
+  type PanelViewId,
+} from "./components/panel/panelTypes";
 import { SalesOpsCrmView } from "./components/SalesOpsCrmView";
 import {
   Activity,
@@ -159,11 +165,44 @@ export const App: React.FC = () => {
   const [aiDraft, setAiDraft] = useState("");
   const [liveInboxItems, setLiveInboxItems] = useState<LiveCrucialEmail[]>([]);
   const [syncingInbox, setSyncingInbox] = useState(false);
+  const [panelViewRequest, setPanelViewRequest] = useState<{ view: PanelViewId; nonce: number } | null>(null);
+  const panelViewNonceRef = useRef(0);
+  const extractSeqRef = useRef(0);
+
+  const closeReviewModal = useCallback(() => {
+    if (savingModalUpdate) return;
+    extractSeqRef.current += 1;
+    setExtractingModal(false);
+    setReviewEmail(null);
+  }, [savingModalUpdate]);
+
+  useEffect(() => {
+    if (!reviewEmail) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeReviewModal();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [reviewEmail, closeReviewModal]);
 
   const showToast = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     setToastKind(kind);
     setToast(msg);
   }, []);
+
+  const openToolkitView = useCallback(
+    (view: PanelViewId) => {
+      panelViewNonceRef.current += 1;
+      setDockToolkit(true);
+      setPanelViewRequest({ view, nonce: panelViewNonceRef.current });
+      if (typeof window !== "undefined" && window.innerWidth < 1280) {
+        showToast("Widen your browser window or open /gmail-panel to use this tool.", "error");
+      }
+    },
+    [showToast],
+  );
 
   const refreshInboxStream = useCallback(async () => {
     try {
@@ -315,14 +354,20 @@ export const App: React.FC = () => {
   }, [data, reviewEmail, setLocation, showToast]);
 
   const handleAssignCarrier = async (shipmentId: string, carrierName: string, buyRate: number) => {
-    const res = await fetch(`/api/loads/${shipmentId}/writeback-carrier`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ carrierName, buyRate }),
-    });
-    const out = await res.json();
-    showToast(out.message || "Updated carrier write-back");
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}/writeback-carrier`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ carrierName, buyRate }),
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Updated carrier write-back" : `Carrier write-back failed (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) await refreshBootstrap();
+    } catch (err) {
+      showToast(`Carrier write-back failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
   // Streams the chosen file through the server (never the TAI key to the browser); only a TAI read-back marks it verified.
@@ -339,6 +384,7 @@ export const App: React.FC = () => {
         res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}/pod?fileName=${encodeURIComponent(file.name)}`, {
           method: "POST",
           headers: { "Content-Type": mimeType },
+          credentials: "include",
           body: file,
         });
       } catch (err) {
@@ -367,80 +413,152 @@ export const App: React.FC = () => {
     shipmentId: string,
     payload: { note?: string; pastedEmailText?: string; containerNumber?: string },
   ) => {
-    const res = await fetch(`/api/loads/${shipmentId}/note`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const out = await res.json();
-    showToast(out.message || "Saved exception note");
-    setNoteDraft("");
-    setPasteEmailDraft("");
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}/note`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(payload),
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Saved exception note" : `Failed to save note (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) {
+        setNoteDraft("");
+        setPasteEmailDraft("");
+        await refreshBootstrap();
+      }
+    } catch (err) {
+      showToast(`Failed to save exception note: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
   const handleDeleteInboxItem = async (emailId: string) => {
-    const res = await fetch(`/api/inbox/${encodeURIComponent(emailId)}`, { method: "DELETE" });
-    const out = await res.json();
-    if (reviewEmail?.id === emailId) setReviewEmail(null);
-    showToast(out.message || "Deleted email tile");
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/inbox/${encodeURIComponent(emailId)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Deleted email tile" : `Failed to delete email tile (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) {
+        if (reviewEmail?.id === emailId) setReviewEmail(null);
+        await Promise.all([refreshBootstrap(), refreshInboxStream()]);
+      }
+    } catch (err) {
+      showToast(`Failed to delete email tile: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
   const handleDeleteLoad = async (shipmentId: string) => {
-    const res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}`, { method: "DELETE" });
-    const out = await res.json();
-    if (expandedLoadId === shipmentId) setExpandedLoadId(null);
-    showToast(out.message || `Deleted load #${shipmentId}`);
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? `Deleted load #${shipmentId}` : `Failed to delete load #${shipmentId} (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) {
+        if (expandedLoadId === shipmentId) setExpandedLoadId(null);
+        await refreshBootstrap();
+      }
+    } catch (err) {
+      showToast(`Failed to delete load #${shipmentId}: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
-  const handleAddCrmLead = async (payload: Partial<CrmLeadItem>) => {
-    const res = await fetch("/api/crm/leads", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const out = await res.json();
-    showToast(out.message || "Added lead to SalesOps CRM");
-    await refreshBootstrap();
+  const handleAddCrmLead = useCallback(
+    async (payload: Partial<CrmLeadItem>): Promise<boolean> => {
+      try {
+        const res = await fetch("/api/crm/leads", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify(payload),
+        });
+        const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+        const ok = Boolean(res.ok && out.ok);
+        showToast(out.message || (ok ? "Added lead to SalesOps CRM" : `Failed to add lead (HTTP ${res.status})`), ok ? "ok" : "error");
+        if (ok) await refreshBootstrap();
+        return ok;
+      } catch (err) {
+        showToast(`Failed to add lead: ${err instanceof Error ? err.message : String(err)}`, "error");
+        return false;
+      }
+    },
+    [refreshBootstrap, showToast],
+  );
+
+  const handleBulkImportCrmLeads = async (leads: Array<Partial<CrmLeadItem>>): Promise<boolean> => {
+    try {
+      const res = await fetch("/api/crm/leads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ leads }),
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Imported leads into SalesOps CRM" : `Failed to import leads (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) await refreshBootstrap();
+      return ok;
+    } catch (err) {
+      showToast(`Failed to import leads: ${err instanceof Error ? err.message : String(err)}`, "error");
+      return false;
+    }
   };
 
-  const handleBulkImportCrmLeads = async (leads: Array<Partial<CrmLeadItem>>) => {
-    const res = await fetch("/api/crm/leads", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ leads }),
-    });
-    const out = await res.json();
-    showToast(out.message || "Imported leads into SalesOps CRM");
-    await refreshBootstrap();
+  const handleUpdateCrmLead = async (id: string, patch: Partial<CrmLeadItem>): Promise<boolean> => {
+    try {
+      const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(patch),
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Updated lead" : `Failed to update lead (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) await refreshBootstrap();
+      return ok;
+    } catch (err) {
+      showToast(`Failed to update lead: ${err instanceof Error ? err.message : String(err)}`, "error");
+      return false;
+    }
   };
 
-  const handleUpdateCrmLead = async (id: string, patch: Partial<CrmLeadItem>) => {
-    const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    const out = await res.json();
-    showToast(out.message || "Updated lead");
-    await refreshBootstrap();
-  };
-
-  const handleDeleteCrmLead = async (id: string) => {
-    const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}`, { method: "DELETE" });
-    const out = await res.json();
-    showToast(out.message || "Deleted lead");
-    await refreshBootstrap();
+  const handleDeleteCrmLead = async (id: string): Promise<boolean> => {
+    try {
+      const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Deleted lead" : `Failed to delete lead (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) await refreshBootstrap();
+      return ok;
+    } catch (err) {
+      showToast(`Failed to delete lead: ${err instanceof Error ? err.message : String(err)}`, "error");
+      return false;
+    }
   };
 
   const handlePushCrmLead = async (id: string) => {
-    const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}/push`, { method: "POST" });
-    const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
-    const pushed = res.ok && out.ok === true;
-    showToast(out.message || (pushed ? "Pushed lead to SalesOps CRM" : `CRM push failed (HTTP ${res.status})`), pushed ? "ok" : "error");
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/crm/leads/${encodeURIComponent(id)}/push`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const pushed = res.ok && out.ok === true;
+      showToast(out.message || (pushed ? "Pushed lead to SalesOps CRM" : `CRM push failed (HTTP ${res.status})`), pushed ? "ok" : "error");
+      await refreshBootstrap();
+    } catch (err) {
+      showToast(`CRM push failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
   const handleSaveSenderToCrm = useCallback(
@@ -455,7 +573,7 @@ export const App: React.FC = () => {
         evidence: `${em.subject} — ${em.body}`,
       });
     },
-    [],
+    [handleAddCrmLead],
   );
 
   const buildLoadFromLead = useCallback(
@@ -478,6 +596,7 @@ export const App: React.FC = () => {
 
   const runLiveEmailExtraction = useCallback(
     async (em: CrucialEmailItem, toastOnSuccess = false): Promise<LoadEntry | null> => {
+      const seq = ++extractSeqRef.current;
       setExtractingModal(true);
       try {
         const res = await fetch("/api/extract-email", {
@@ -495,6 +614,7 @@ export const App: React.FC = () => {
           entry?: LoadEntry;
           summary?: string;
         };
+        if (seq !== extractSeqRef.current) return null;
         if (res.ok && out.entry) {
           setReviewExtractedEntry(out.entry);
           setReviewPoDraft((prev) => prev || out.entry?.references.customerPO || "");
@@ -512,7 +632,9 @@ export const App: React.FC = () => {
       } catch {
         // Keep extractedFields / email regex fallback
       } finally {
-        setExtractingModal(false);
+        if (seq === extractSeqRef.current) {
+          setExtractingModal(false);
+        }
       }
       return null;
     },
@@ -656,14 +778,21 @@ export const App: React.FC = () => {
       promptPodUpload(em.loadId);
       return;
     }
-    const res = await fetch(`/api/inbox/${encodeURIComponent(em.id)}/apply`, {
-      method: "POST",
-      credentials: "include",
-    });
-    const out = (await res.json().catch(() => ({}))) as { message?: string };
-    showToast(out.message || "Applied email diff");
-    setReviewEmail((prev) => (prev && prev.id === em.id ? { ...prev, applied: true } : prev));
-    await refreshBootstrap();
+    try {
+      const res = await fetch(`/api/inbox/${encodeURIComponent(em.id)}/apply`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? "Applied email diff" : `Failed to apply email diff (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) {
+        setReviewEmail((prev) => (prev && prev.id === em.id ? { ...prev, applied: true } : prev));
+        await Promise.all([refreshBootstrap(), refreshInboxStream()]);
+      }
+    } catch (err) {
+      showToast(`Failed to apply email diff: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
 
   const handleApplyModalToLoadAndTai = async (em: CrucialEmailItem) => {
@@ -864,15 +993,34 @@ export const App: React.FC = () => {
   };
 
   const simulateWebhook = async (kind: "gps" | "invoice") => {
-    const res = await fetch("/api/webhooks/tai/simulate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind }),
-    });
-    const out = await res.json();
-    showToast(out.message);
-    await refreshBootstrap();
+    try {
+      const res = await fetch("/api/webhooks/tai/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ kind }),
+      });
+      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      const ok = Boolean(res.ok && out.ok);
+      showToast(out.message || (ok ? `Simulated ${kind} webhook` : `Webhook simulation failed (HTTP ${res.status})`), ok ? "ok" : "error");
+      if (ok) await refreshBootstrap();
+    } catch (err) {
+      showToast(`Webhook simulation failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   };
+
+  const refreshAllData = useCallback(async () => {
+    await Promise.all([refreshBootstrap(), refreshInboxStream()]);
+  }, [refreshBootstrap, refreshInboxStream]);
+
+  const existingCustomerKeys = useMemo(
+    () => buildExistingCustomerSet(data?.customers || [], data?.shipments || []),
+    [data?.customers, data?.shipments],
+  );
+  const netNewCrmLeadCount = useMemo(
+    () => (data?.crmLeads || []).filter((l) => !isKnownExistingCustomer(l.company, existingCustomerKeys)).length,
+    [data?.crmLeads, existingCustomerKeys],
+  );
 
   if (authGateUrl || authUnavailableMessage) {
     return (
@@ -990,7 +1138,7 @@ export const App: React.FC = () => {
             onBuilderChange={setBuilderEntry}
             onApplyEmailAction={handleApplyEmailAction}
             onUploadPod={promptPodUpload}
-            onRefresh={refreshBootstrap}
+            onRefresh={refreshAllData}
             onBooked={async (_ids, msg) => {
               showToast(msg);
               await refreshBootstrap();
@@ -1036,7 +1184,7 @@ export const App: React.FC = () => {
     { path: "/", label: "Live Ops Inbox", icon: Inbox, badge: openActionsCount },
     { path: "/dispatch", label: "Unified Dispatch", icon: Layers, badge: totalShipmentsCount.toLocaleString() },
     { path: "/load-builder", label: "Compact Builder", icon: PlusCircle, badge: "Fast" },
-    { path: "/salesops", label: "SalesOps CRM", icon: Handshake, badge: data.crmLeads?.length ?? 0 },
+    { path: "/salesops", label: "SalesOps CRM", icon: Handshake, badge: netNewCrmLeadCount },
     { path: "/ai-assistant", label: "TAI Copilot", icon: Bot, badge: null },
     { path: "/pod-billing", label: "POD & Webhooks", icon: FileCheck2, badge: data.kpis.emailPodReady },
   ];
@@ -1139,7 +1287,7 @@ export const App: React.FC = () => {
                   className="font-mono text-[10px] truncate"
                   style={{ color: sbConnected ? "#66d9a2" : sbError ? "#ff525a" : "#f5ae39" }}
                 >
-                  ● {sbConnected ? `Live (${totalShipmentsCount.toLocaleString()} loads)` : sbError ? "Offline / Error" : "Offline / Error"}
+                  ● {sbConnected ? `Live (${totalShipmentsCount.toLocaleString()} loads)` : sbError ? "Error" : "Offline (Fallback)"}
                 </span>
               </div>
               <div className="px-2 flex justify-between" style={{ color: "#c1d1e0" }}>
@@ -1162,7 +1310,7 @@ export const App: React.FC = () => {
             style={{ background: "#13171d", border: "1px solid #222933" }}
           >
             <div className="truncate font-mono text-[10px]" style={{ color: "#66d9a2" }}>
-              {data.user?.email || "chriss@primarycompanies.com"}
+              {data.user?.email || "Not signed in"}
             </div>
             <div className="flex justify-between font-mono">
               <span className="text-white">{totalShipmentsCount.toLocaleString()} loads</span>
@@ -1306,7 +1454,16 @@ export const App: React.FC = () => {
                       return (
                         <div
                           key={em.id}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => openReviewModal(em)}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              openReviewModal(em);
+                            }
+                          }}
                           className="p-4 rounded-xl flex flex-col justify-between gap-3 cursor-pointer transition-all hover:border-[#1768b2]"
                           style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)" }}
                         >
@@ -1401,9 +1558,19 @@ export const App: React.FC = () => {
 
                           <div className="space-y-2">
                             <div
+                              role="button"
+                              tabIndex={0}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openReviewModal(em);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  openReviewModal(em);
+                                }
                               }}
                               className="p-2 rounded-lg text-xs flex items-center justify-between gap-2 cursor-pointer hover:opacity-90"
                               style={{ background: "var(--pf-surface-raised)" }}
@@ -1522,6 +1689,8 @@ export const App: React.FC = () => {
                   }}
                   onToast={showToast}
                   onExtractSampleTender={extractMultiStopTender}
+                  onOpenBolGenerator={() => openToolkitView("tools-bol")}
+                  onOpenQuoteBuilder={() => openToolkitView("quote-builder")}
                 />
               </div>
             )}
@@ -1741,10 +1910,13 @@ export const App: React.FC = () => {
 
           return (
             <div
-              onClick={() => setReviewEmail(null)}
+              onClick={closeReviewModal}
               className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
             >
               <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Review email ${reviewEmail.subject}`}
                 onClick={(e) => e.stopPropagation()}
                 className="max-w-5xl w-full max-h-[92vh] flex flex-col rounded-2xl overflow-hidden shadow-2xl"
                 style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)" }}
@@ -1829,8 +2001,10 @@ export const App: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setReviewEmail(null)}
-                      className="p-1.5 rounded-lg"
+                      disabled={savingModalUpdate}
+                      aria-label="Close review email dialog"
+                      onClick={closeReviewModal}
+                      className="p-1.5 rounded-lg disabled:opacity-45"
                       style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                       title="Close review modal"
                     >
@@ -2159,7 +2333,8 @@ export const App: React.FC = () => {
               onBuilderChange={setBuilderEntry}
               onApplyEmailAction={handleApplyEmailAction}
               onUploadPod={promptPodUpload}
-              onRefresh={refreshBootstrap}
+              onRefresh={refreshAllData}
+              requestedView={panelViewRequest}
               onOpenDashboardLoad={openLoadInDispatch}
               onBooked={async (_ids, msg) => {
                 showToast(msg);

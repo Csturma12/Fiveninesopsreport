@@ -590,11 +590,18 @@ export const ApEmailsView: React.FC<ApEmailsViewProps> = ({
   useEffect(() => {
     let active = true;
     void (async () => {
-      const savedQuery = await getPanelPref("pf_ap_FilterQuery", DEFAULT_AP_QUERY);
-      const savedCfg = await getPanelPref("pf_ap_TaskConfig", DEFAULT_AP_CONFIG);
-      if (!active) return;
-      setFilterQuery(savedQuery);
-      setConfig(savedCfg);
+      try {
+        const savedQuery = await getPanelPref("pf_ap_FilterQuery", DEFAULT_AP_QUERY);
+        const savedCfg = await getPanelPref("pf_ap_TaskConfig", DEFAULT_AP_CONFIG);
+        if (!active) return;
+        setFilterQuery(typeof savedQuery === "string" ? savedQuery : DEFAULT_AP_QUERY);
+        setConfig({
+          ...DEFAULT_AP_CONFIG,
+          ...(savedCfg && typeof savedCfg === "object" ? savedCfg : {}),
+        });
+      } catch {
+        // Keep defaults if preference bridge is unavailable
+      }
     })();
     return () => {
       active = false;
@@ -602,19 +609,30 @@ export const ApEmailsView: React.FC<ApEmailsViewProps> = ({
   }, []);
 
   const handleSavePrefs = async () => {
-    await setPanelPref("pf_ap_FilterQuery", filterQuery);
-    await setPanelPref("pf_ap_TaskConfig", config);
-    onToast("Saved AP filter query & task rules to extension preferences!");
-    setShowConfig(false);
+    const qOk = await setPanelPref("pf_ap_FilterQuery", filterQuery);
+    const cOk = await setPanelPref("pf_ap_TaskConfig", config);
+    if (qOk && cOk) {
+      onToast("Saved AP filter query & task rules to extension preferences!");
+      setShowConfig(false);
+    } else {
+      onToast("Saved locally, but extension preference sync timed out.", "error");
+    }
   };
 
   const handleCaptureInvoiceThread = async () => {
     setBusy(true);
     try {
       const cap = await captureGmailThread();
-      const subj = cap.thread?.subject || "Carrier Invoice #INV-8841 · Load 132738007 ($2,450)";
-      const sender = cap.thread?.sender || "billing@carrier.com";
-      const body = cap.thread?.bodyText || "";
+      if (!cap.ok || !cap.thread || (!cap.thread.subject.trim() && !cap.thread.bodyText.trim())) {
+        onToast(
+          cap.error || "No open Gmail carrier invoice thread captured — open an invoice email and try again.",
+          "error",
+        );
+        return;
+      }
+      const subj = cap.thread.subject.trim();
+      const sender = cap.thread.sender.trim();
+      const body = cap.thread.bodyText || "";
       const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
         "/api/panel/ap-tasks",
         {
@@ -623,18 +641,20 @@ export const ApEmailsView: React.FC<ApEmailsViewProps> = ({
             subject: subj,
             sender,
             bodyText: body,
-            podAttached: (cap.thread?.attachments.length || 0) > 0,
+            podAttached: cap.thread.attachments.length > 0,
             config,
           }),
         },
         apiCtx,
       );
-      onToast(
-        ok && data.ok !== false
-          ? data.message || "Captured carrier invoice email into AP Queue"
-          : "Logged AP check item",
-      );
+      if (!ok || data.ok === false) {
+        onToast(data.message || "Failed to log carrier invoice email into AP Queue.", "error");
+        return;
+      }
+      onToast(data.message || "Captured carrier invoice email into AP Queue", "ok");
       await onRefreshTasks();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to capture carrier invoice thread.", "error");
     } finally {
       setBusy(false);
     }
@@ -645,18 +665,24 @@ export const ApEmailsView: React.FC<ApEmailsViewProps> = ({
       onToast(`Cannot approve Inv ${task.invoiceNumber || "—"}: POD required by AP rules.`, "error");
       return;
     }
-    const { ok } = await panelFetchJson(
-      "/api/panel/ap-tasks",
-      {
-        method: "POST",
-        body: JSON.stringify({ id: task.id, action: "resolve", status: "resolved" }),
-      },
-      apiCtx,
-    );
-    if (ok) {
+    try {
+      const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        "/api/panel/ap-tasks",
+        {
+          method: "POST",
+          body: JSON.stringify({ id: task.id, action: "resolve", status: "resolved" }),
+        },
+        apiCtx,
+      );
+      if (!ok || data.ok === false) {
+        onToast(data.message || `Failed to resolve AP item ${task.invoiceNumber || `#${task.shipmentId}`}.`, "error");
+        return;
+      }
       const amtStr = (Number(task.amount) || 0) > 0 ? ` ($${Number(task.amount).toLocaleString()})` : "";
       onToast(`Resolved AP item ${task.invoiceNumber && task.invoiceNumber !== "—" ? task.invoiceNumber : `#${task.shipmentId}`}${amtStr}`);
       await onRefreshTasks();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Network error resolving AP item.", "error");
     }
   };
 

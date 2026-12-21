@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { CrmLeadItem, CrmLeadSource, CrmLeadStage, CustomerOption, OpsShipment } from "@shared/tai-webhook-schema";
 import { buildExistingCustomerSet, isKnownExistingCustomer } from "./panel/panelTypes";
 import {
@@ -19,10 +19,10 @@ interface SalesOpsCrmViewProps {
   customers?: CustomerOption[];
   shipments?: OpsShipment[];
   crmWebhookUrl: string;
-  onAddLead: (payload: Partial<CrmLeadItem>) => Promise<void>;
-  onBulkImportLeads: (leads: Array<Partial<CrmLeadItem>>) => Promise<void>;
-  onUpdateLead: (id: string, patch: Partial<CrmLeadItem>) => Promise<void>;
-  onDeleteLead: (id: string) => Promise<void>;
+  onAddLead: (payload: Partial<CrmLeadItem>) => Promise<boolean>;
+  onBulkImportLeads: (leads: Array<Partial<CrmLeadItem>>) => Promise<boolean>;
+  onUpdateLead: (id: string, patch: Partial<CrmLeadItem>) => Promise<boolean>;
+  onDeleteLead: (id: string) => Promise<boolean>;
   onPushLead: (id: string) => Promise<void>;
   onBuildLoadFromLead: (lead: CrmLeadItem) => void;
 }
@@ -56,23 +56,73 @@ function exportForClay(leads: CrmLeadItem[]) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function parseDelimitedRecords(raw: string): string[][] {
+  let delim = ",";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      if (inQuotes && raw[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && (ch === "\n" || ch === "\r")) {
+      break;
+    } else if (!inQuotes && ch === "\t") {
+      delim = "\t";
+      break;
+    }
+  }
+
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  inQuotes = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"' && field.length === 0) {
+      inQuotes = true;
+    } else if (ch === delim) {
+      row.push(field.trim());
+      field = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && raw[i + 1] === "\n") i++;
+      row.push(field.trim());
+      field = "";
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field.trim());
+  if (row.some((cell) => cell.length > 0)) rows.push(row);
+  return rows;
+}
+
 function parseSimpleCsv(raw: string): Array<Partial<CrmLeadItem>> {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return [];
-  const delim = lines[0].includes("\t") ? "\t" : ",";
-  const splitRow = (line: string) =>
-    line.split(delim).map((cell) => cell.trim().replace(/^"|"$/g, ""));
+  const rows = parseDelimitedRecords(raw);
+  if (rows.length === 0) return [];
 
-  const header = splitRow(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
+  const header = rows[0].map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
   const hasHeader = header.some((h) => ["company", "companyname"].includes(h));
-  const dataLines = hasHeader ? lines.slice(1) : lines;
+  const dataRows = hasHeader ? rows.slice(1) : rows;
 
-  return dataLines
-    .map((line) => {
-      const cols = splitRow(line);
+  return dataRows
+    .map((cols) => {
       if (!hasHeader) {
         return {
           company: cols[0] || "",
@@ -119,7 +169,22 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
   const [showAddForm, setShowAddForm] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [csvText, setCsvText] = useState("");
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [creatingLead, setCreatingLead] = useState(false);
+  const [importingCsv, setImportingCsv] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [editingLead, setEditingLead] = useState<CrmLeadItem | null>(null);
+
+  useEffect(() => {
+    if (!editingLead) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !savingEdit) {
+        setEditingLead(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingLead, savingEdit]);
 
   const [newLead, setNewLead] = useState({
     company: "",
@@ -178,21 +243,27 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newLead.company.trim() || typedCompanyIsExisting) return;
-    await onAddLead(newLead);
-    setNewLead({
-      company: "",
-      contact: "",
-      email: "",
-      phone: "",
-      location: "",
-      source: "Manual",
-      status: "New",
-      followUp: "",
-      evidence: "",
-      estimatedLanes: "",
-    });
-    setShowAddForm(false);
+    if (!newLead.company.trim() || typedCompanyIsExisting || creatingLead) return;
+    setCreatingLead(true);
+    try {
+      const ok = await onAddLead(newLead);
+      if (!ok) return;
+      setNewLead({
+        company: "",
+        contact: "",
+        email: "",
+        phone: "",
+        location: "",
+        source: "Manual",
+        status: "New",
+        followUp: "",
+        evidence: "",
+        estimatedLanes: "",
+      });
+      setShowAddForm(false);
+    } finally {
+      setCreatingLead(false);
+    }
   };
 
   return (
@@ -340,19 +411,20 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={creatingLead}
               onClick={() => setShowAddForm(false)}
-              className="px-3 py-1.5 rounded-lg text-xs"
+              className="px-3 py-1.5 rounded-lg text-xs disabled:opacity-45"
               style={{ background: "var(--pf-surface-raised)" }}
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={typedCompanyIsExisting}
+              disabled={typedCompanyIsExisting || creatingLead}
               className="px-4 py-1.5 rounded-lg text-xs font-bold disabled:opacity-45"
               style={{ background: "var(--pf-primary)", color: "var(--pf-primary-fg)" }}
             >
-              Save Lead to CRM
+              {creatingLead ? "Saving…" : "Save Lead to CRM"}
             </button>
           </div>
         </form>
@@ -367,37 +439,94 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
           <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--pf-text-muted)" }}>
             Paste CSV / TSV Rows (Company, Contact, Email, Phone, Location, Evidence)
           </div>
+          {importNotice && (
+            <div
+              role="alert"
+              className="p-2.5 rounded-lg text-xs font-semibold"
+              style={{
+                background: "var(--pf-warning-dim)",
+                color: "var(--pf-warning)",
+                border: "1px solid var(--pf-warning)",
+              }}
+            >
+              {importNotice}
+            </div>
+          )}
           <textarea
             rows={4}
             value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
+            onChange={(e) => {
+              setCsvText(e.target.value);
+              if (importNotice) setImportNotice(null);
+            }}
             placeholder={"Company Name, Contact Name, Email, Phone, Location, Evidence\nAcme Refractories, Jane Doe, jdoe@acme.com, 555-221-9000, Pittsburgh PA, 10 flatbed loads/mo"}
             className="pf-input font-mono"
           />
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setShowImport(false)}
-              className="px-3 py-1.5 rounded-lg text-xs"
+              disabled={importingCsv}
+              onClick={() => {
+                setShowImport(false);
+                setImportNotice(null);
+              }}
+              className="px-3 py-1.5 rounded-lg text-xs disabled:opacity-45"
               style={{ background: "var(--pf-surface-raised)" }}
             >
               Cancel
             </button>
             <button
               type="button"
+              disabled={importingCsv || !csvText.trim()}
               onClick={async () => {
-                const parsed = parseSimpleCsv(csvText).filter(
-                  (r) => !isKnownExistingCustomer(r.company, existingCustomerKeys),
-                );
-                if (parsed.length === 0) return;
-                await onBulkImportLeads(parsed);
-                setCsvText("");
-                setShowImport(false);
+                const rawParsed = parseSimpleCsv(csvText);
+                if (rawParsed.length === 0) {
+                  setImportNotice("No valid rows with a company name were found in the pasted CSV.");
+                  return;
+                }
+                const existingLeadKeys = new Set(leads.map((l) => l.company.trim().toLowerCase()).filter(Boolean));
+                let skippedExisting = 0;
+                let skippedDup = 0;
+                const seenBatch = new Set<string>();
+                const toImport: Array<Partial<CrmLeadItem>> = [];
+                for (const r of rawParsed) {
+                  const key = String(r.company || "").trim().toLowerCase();
+                  if (isKnownExistingCustomer(r.company, existingCustomerKeys)) {
+                    skippedExisting += 1;
+                    continue;
+                  }
+                  if (existingLeadKeys.has(key) || seenBatch.has(key)) {
+                    skippedDup += 1;
+                    continue;
+                  }
+                  seenBatch.add(key);
+                  toImport.push(r);
+                }
+                if (toImport.length === 0) {
+                  const reasons: string[] = [];
+                  if (skippedExisting > 0) reasons.push(`${skippedExisting} existing customer${skippedExisting === 1 ? "" : "s"}`);
+                  if (skippedDup > 0) reasons.push(`${skippedDup} duplicate${skippedDup === 1 ? "" : "s"}`);
+                  setImportNotice(`All ${rawParsed.length} row(s) were skipped (${reasons.join(", ")}). Nothing was imported.`);
+                  return;
+                }
+                setImportingCsv(true);
+                setImportNotice(null);
+                try {
+                  const ok = await onBulkImportLeads(toImport);
+                  if (!ok) {
+                    setImportNotice("Import failed — your pasted rows were kept so you can retry.");
+                    return;
+                  }
+                  setCsvText("");
+                  setShowImport(false);
+                } finally {
+                  setImportingCsv(false);
+                }
               }}
-              className="px-4 py-1.5 rounded-lg text-xs font-bold"
+              className="px-4 py-1.5 rounded-lg text-xs font-bold disabled:opacity-45"
               style={{ background: "var(--pf-primary)", color: "var(--pf-primary-fg)" }}
             >
-              Import Rows
+              {importingCsv ? "Importing…" : "Import Rows"}
             </button>
           </div>
         </div>
@@ -566,15 +695,24 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
       {/* Inline Edit Lead Modal */}
       {editingLead && (
         <div
-          onClick={() => setEditingLead(null)}
+          onClick={() => !savingEdit && setEditingLead(null)}
           className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
         >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Edit lead ${editingLead.company}`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={async (e) => {
               e.preventDefault();
-              await onUpdateLead(editingLead.id, editingLead);
-              setEditingLead(null);
+              if (savingEdit) return;
+              setSavingEdit(true);
+              try {
+                const ok = await onUpdateLead(editingLead.id, editingLead);
+                if (ok) setEditingLead(null);
+              } finally {
+                setSavingEdit(false);
+              }
             }}
             className="max-w-lg w-full p-5 rounded-2xl space-y-3 shadow-2xl"
             style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)" }}
@@ -583,12 +721,19 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
               <h3 className="text-base font-semibold">Edit Lead · {editingLead.company}</h3>
               <button
                 type="button"
+                disabled={savingEdit}
                 onClick={async () => {
+                  if (savingEdit) return;
                   const id = editingLead.id;
-                  setEditingLead(null);
-                  await onDeleteLead(id);
+                  setSavingEdit(true);
+                  try {
+                    const ok = await onDeleteLead(id);
+                    if (ok) setEditingLead(null);
+                  } finally {
+                    setSavingEdit(false);
+                  }
                 }}
-                className="px-2.5 py-1 rounded text-xs font-semibold inline-flex items-center gap-1"
+                className="px-2.5 py-1 rounded text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-45"
                 style={{ background: "var(--pf-danger-dim)", color: "var(--pf-danger)" }}
               >
                 <Trash2 size={12} /> Delete Lead
@@ -663,18 +808,20 @@ export const SalesOpsCrmView: React.FC<SalesOpsCrmViewProps> = ({
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
+                disabled={savingEdit}
                 onClick={() => setEditingLead(null)}
-                className="px-3 py-1.5 rounded-lg text-xs"
+                className="px-3 py-1.5 rounded-lg text-xs disabled:opacity-45"
                 style={{ background: "var(--pf-surface-raised)" }}
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded-lg text-xs font-bold"
+                disabled={savingEdit}
+                className="px-4 py-1.5 rounded-lg text-xs font-bold disabled:opacity-45"
                 style={{ background: "var(--pf-primary)", color: "var(--pf-primary-fg)" }}
               >
-                Save Changes
+                {savingEdit ? "Saving…" : "Save Changes"}
               </button>
             </div>
           </form>

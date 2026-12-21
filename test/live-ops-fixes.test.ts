@@ -700,3 +700,205 @@ test("harvestStopsToKnowledgeBase enriches store.facilities and POST /api/agent/
     assert.equal(targetShipment?.lastAgentAction?.agent, "grok");
   });
 });
+
+test("server-core regression fixes: buyRate validation, failed carrier/PO rollback, simulate 404, CRM spoof strip, cents, CORS, webhookLogs cap", async () => {
+  resetTaiAuthHalt();
+  clearTaiPushLogs();
+
+  const shipment = store.shipments.find((s) => s.id === "132742212")!;
+  const shipmentSnap = structuredClone(shipment);
+  const savedEmails = store.crucialEmails;
+  const savedShipments = store.shipments;
+  const savedLogs = store.webhookLogs;
+
+  const tempEmailId = "test-po-fail-email-1";
+  const tempEmail = {
+    id: tempEmailId,
+    category: "diffs" as const,
+    source: "ap_inbox" as const,
+    subject: "PO Update for 132742212",
+    from: "ops@example.com",
+    received: "Now",
+    loadId: shipment.id,
+    diffType: "missing_po" as const,
+    diffLabel: "Extracted PO Update",
+    diffValue: "PO-FAIL-999",
+    ctaLabel: "Write PO",
+    body: "PO-FAIL-999",
+    extractedPo: "PO-FAIL-999",
+    applied: false,
+  };
+
+  let createdLeadId: string | null = null;
+  try {
+    await withServer(
+      {
+        bookingOptions: { billingWriteEnabled: true },
+        helperOptions: {
+          credential: FIXTURE_CRED,
+          baseUrl: "https://tai.fixture.test",
+          liveAllowed: true,
+          writebackEnabled: true,
+          supabaseClient: null,
+          fetchImpl: async (url) => {
+            const u = String(url);
+            if (u.includes("/CarrierCharges") || u.includes("/ShipmentReferenceNumbers")) {
+              return new Response("TAI rejected", { status: 500 });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
+        },
+      },
+      async (baseUrl) => {
+        // 1. Invalid buyRate returns 400 on PATCH /api/loads/:id
+        for (const badBuy of [-50, "abc", "Infinity"]) {
+          const badPatch = await fetch(`${baseUrl}/api/loads/${shipment.id}`, {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ buyRate: badBuy }),
+          });
+          assert.equal(badPatch.status, 400, `PATCH buyRate=${badBuy} should be 400`);
+        }
+
+        // 2. Failed PATCH carrierCharges keeps original carrier/buy and returns 502
+        const carrierFail = await fetch(`${baseUrl}/api/loads/${shipment.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ carrier: "FOX CARRIERS", buy: 1999, pushToTai: true }),
+        });
+        assert.equal(carrierFail.status, 502);
+        const carrierFailJson = (await carrierFail.json()) as { ok: boolean };
+        assert.equal(carrierFailJson.ok, false);
+        assert.equal(shipment.carrier, shipmentSnap.carrier);
+        assert.equal(shipment.buy, shipmentSnap.buy);
+
+        // 3. POST /api/inbox/:id/apply validates buyRate (400)
+        store.crucialEmails = [tempEmail, ...savedEmails];
+        const badApplyBuy = await fetch(`${baseUrl}/api/inbox/${tempEmailId}/apply`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ buyRate: -10 }),
+        });
+        assert.equal(badApplyBuy.status, 400);
+        assert.equal(tempEmail.applied, false);
+
+        // 4. POST /api/inbox/:id/apply PO failure does NOT fake applied: true
+        const poFailRes = await fetch(`${baseUrl}/api/inbox/${tempEmailId}/apply`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        assert.equal(poFailRes.status, 502);
+        const poFailJson = (await poFailRes.json()) as { ok: boolean };
+        assert.equal(poFailJson.ok, false);
+        assert.equal(tempEmail.applied, false);
+        assert.equal(shipment.po, shipmentSnap.po);
+
+        // 5. PATCH /api/crm/leads/:id ignores spoofed pushedToVercelCrm: true, id, capturedAt
+        const addLeadRes = await fetch(`${baseUrl}/api/crm/leads`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            company: "Permian Basin Valve Corp",
+            contact: "buyer@permianvalve.example",
+            location: "Odessa, TX",
+          }),
+        });
+        assert.equal(addLeadRes.status, 200);
+        const addLeadJson = (await addLeadRes.json()) as {
+          lead: { id: string; capturedAt: string; pushedToVercelCrm?: boolean };
+        };
+        createdLeadId = addLeadJson.lead.id;
+        const origCapturedAt = addLeadJson.lead.capturedAt;
+
+        const patchLeadRes = await fetch(`${baseUrl}/api/crm/leads/${createdLeadId}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "spoofed-id",
+            capturedAt: "2000-01-01T00:00:00.000Z",
+            pushedToVercelCrm: true,
+            status: "Qualified",
+          }),
+        });
+        assert.equal(patchLeadRes.status, 200);
+        const patchLeadJson = (await patchLeadRes.json()) as {
+          lead: { id: string; capturedAt: string; pushedToVercelCrm?: boolean; status: string };
+        };
+        assert.equal(patchLeadJson.lead.id, createdLeadId);
+        assert.equal(patchLeadJson.lead.capturedAt, origCapturedAt);
+        assert.notEqual(patchLeadJson.lead.pushedToVercelCrm, true);
+        assert.equal(patchLeadJson.lead.status, "Qualified");
+
+        // 6. extractedAmounts preserves decimal cents
+        const checkRes = await fetch(`${baseUrl}/api/panel/check-email`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            subject: "Updated rate",
+            bodyText: "Total linehaul is $2,350.75 and fuel is $412.50",
+          }),
+        });
+        assert.equal(checkRes.status, 200);
+        const checkJson = (await checkRes.json()) as { extractedAmounts: number[] };
+        assert.deepEqual(checkJson.extractedAmounts, [2350.75, 412.5]);
+
+        // 7. CORS rejects https://mail.google.com.evil.com and sets Vary: Origin
+        const evilCors = await fetch(`${baseUrl}/api/inbox/ingest`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://mail.google.com.evil.com",
+          },
+          body: JSON.stringify({ items: [] }),
+        });
+        assert.equal(evilCors.status, 200);
+        assert.equal(evilCors.headers.get("access-control-allow-origin"), null);
+        assert.match(evilCors.headers.get("vary") || "", /Origin/i);
+
+        const goodCors = await fetch(`${baseUrl}/api/inbox/ingest`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://mail.google.com",
+          },
+          body: JSON.stringify({ items: [] }),
+        });
+        assert.equal(goodCors.headers.get("access-control-allow-origin"), "https://mail.google.com");
+
+        // 8. /api/webhooks/tai/simulate returns 404 JSON when store.shipments is empty
+        store.shipments = [];
+        for (const kind of ["gps", "invoice"]) {
+          const simEmpty = await fetch(`${baseUrl}/api/webhooks/tai/simulate`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ kind }),
+          });
+          assert.equal(simEmpty.status, 404);
+          const simJson = (await simEmpty.json()) as { ok: boolean };
+          assert.equal(simJson.ok, false);
+        }
+      },
+    );
+
+    // 9. webhookLogs capped at 200 entries
+    store.webhookLogs = [];
+    for (let i = 0; i < 225; i++) {
+      store.pushWebhookLog({
+        id: `cap-${i}`,
+        timestamp: new Date().toISOString(),
+        type: "ShipmentDetailUpdateUrl",
+        shipmentId: "132742212",
+        summary: `Entry ${i}`,
+      });
+    }
+    assert.equal(store.webhookLogs.length, 200);
+    assert.equal(store.webhookLogs[0].id, "cap-224");
+  } finally {
+    Object.assign(shipment, shipmentSnap);
+    store.crucialEmails = savedEmails;
+    store.shipments = savedShipments;
+    store.webhookLogs = savedLogs;
+    if (createdLeadId) store.deleteCrmLead(createdLeadId);
+  }
+});

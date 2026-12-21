@@ -2,7 +2,7 @@ import React from "react";
 import type { LoadEntry } from "@shared/load-entry";
 import { Plus, PlusCircle, Printer, Reply, X } from "lucide-react";
 import { insertGmailReply } from "./extensionBridge";
-import { openPrintableHtmlWindow, type PanelViewId, type QuoteDraftState } from "./panelTypes";
+import { escapeHtml, openPrintableHtmlWindow, type PanelViewId, type QuoteDraftState } from "./panelTypes";
 
 interface QuoteBuilderViewProps {
   quote: QuoteDraftState;
@@ -11,6 +11,15 @@ interface QuoteBuilderViewProps {
   onBuilderChange: (next: LoadEntry) => void;
   onNavigate: (view: PanelViewId) => void;
   onToast: (msg: string, kind?: "ok" | "error") => void;
+}
+
+let nextAccessorialSeq = 0;
+function createAccessorialId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `qa-${crypto.randomUUID()}`;
+  }
+  nextAccessorialSeq += 1;
+  return `qa-${Date.now()}-${nextAccessorialSeq}`;
 }
 
 const QUOTE_NOTE_CHIPS = [
@@ -49,7 +58,11 @@ function buildFormattedQuote(q: QuoteDraftState) {
     .filter((line, idx, arr) => line !== "" || arr[idx - 1] !== "")
     .join("\n");
 
-  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const esc = escapeHtml;
+  const validityTransitParts = [
+    q.validUntil ? `Valid through ${esc(q.validUntil)}` : "",
+    q.transitNote ? esc(q.transitNote) : "",
+  ].filter(Boolean);
   const html = `<div style="font-family:system-ui,-apple-system,sans-serif;font-size:13px;color:#12345a;max-width:620px;border:1px solid #dce5ee;border-radius:8px;overflow:hidden">
     <div style="height:4px;background:linear-gradient(90deg,#12345a 0%,#1768b2 48%,#21b975 82%,#66d9a2 100%)"></div>
     <div style="padding:14px 16px">
@@ -62,7 +75,7 @@ function buildFormattedQuote(q: QuoteDraftState) {
         <tr style="background:#f7f9fc"><td style="padding:8px 6px;font-weight:700">Total All-In Rate</td><td style="padding:8px 6px;text-align:right;font-weight:700;color:#21b975;font-size:14px">$${allInTotal.toLocaleString()}</td></tr>
       </table>
       ${q.equipmentNotes ? `<div style="margin-top:10px;font-size:12px;color:#334155"><strong>Notes &amp; Terms:</strong> ${esc(q.equipmentNotes)}</div>` : ""}
-      ${q.validUntil ? `<div style="margin-top:4px;font-size:11px;color:#64748b">Valid through ${esc(q.validUntil)} · ${esc(q.transitNote)}</div>` : ""}
+      ${validityTransitParts.length > 0 ? `<div style="margin-top:4px;font-size:11px;color:#64748b">${validityTransitParts.join(" · ")}</div>` : ""}
     </div>
   </div>`;
 
@@ -84,7 +97,7 @@ export const QuoteBuilderView: React.FC<QuoteBuilderViewProps> = ({
       ...quote,
       accessorials: [
         ...quote.accessorials,
-        { id: `qa-${Date.now()}`, name: "Tarp Fee", amount: 150 },
+        { id: createAccessorialId(), name: "Tarp Fee", amount: 150 },
       ],
     });
   };
@@ -113,7 +126,7 @@ export const QuoteBuilderView: React.FC<QuoteBuilderViewProps> = ({
   };
 
   const handlePrintQuote = () => {
-    const doc = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Quote ${quote.customerName}</title></head>
+    const doc = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Quote ${escapeHtml(quote.customerName)}</title></head>
     <body style="padding:32px;background:#fff">${formatted.html}<script>window.onload=()=>setTimeout(()=>window.print(),250);</script></body></html>`;
     const ok = openPrintableHtmlWindow(`Quote — ${quote.customerName || "Customer"}`, doc);
     onToast(ok ? "Opened printable Customer Quote sheet" : "Pop-up blocked — use Insert Quote into Gmail Reply", ok ? "ok" : "error");

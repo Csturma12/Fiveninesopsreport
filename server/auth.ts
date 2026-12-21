@@ -119,8 +119,16 @@ export function assertProductionAuthConfig(env: AuthEnv = process.env): void {
     );
     throw new Error(`Missing required production auth env: ${missing.join(", ")}`);
   }
-  if (env.AUTH_PROVIDER === "workos" && new URL(env.APP_BASE_URL!).protocol !== "https:") {
-    throw new Error("WorkOS requires an HTTPS APP_BASE_URL in production.");
+  if (env.AUTH_PROVIDER === "workos") {
+    let baseUrl: URL;
+    try {
+      baseUrl = new URL(env.APP_BASE_URL!);
+    } catch {
+      throw new Error("APP_BASE_URL must be a valid URL when AUTH_PROVIDER=workos.");
+    }
+    if (baseUrl.protocol !== "https:") {
+      throw new Error("WorkOS requires an HTTPS APP_BASE_URL in production.");
+    }
   }
   if (env.AUTH_DISABLED === "true") {
     console.warn("[auth] AUTH_DISABLED=true is ignored in production; staff sign-in is enforced.");
@@ -270,6 +278,58 @@ function startSession(res: Response, user: StaffUser, secure: boolean): void {
   });
 }
 
+const GOOGLE_LOGIN_TTL_MS = 10 * 60 * 1000;
+
+interface GoogleLoginFlow {
+  state: string;
+  returnTo: string;
+  expiresAt: number;
+}
+
+function googleLoginCookieName(secure: boolean): string {
+  return secure ? "__Host-fivenines_google_login" : "fivenines_google_login";
+}
+
+function signGoogleLoginFlow(flow: GoogleLoginFlow): string {
+  const payload = Buffer.from(JSON.stringify(flow)).toString("base64url");
+  const sig = crypto.createHmac("sha256", sessionSecret()).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyGoogleLoginFlow(token: string | undefined): GoogleLoginFlow | null {
+  if (!token || !token.includes(".")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac("sha256", sessionSecret()).update(payload).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expected);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Partial<GoogleLoginFlow>;
+    if (
+      typeof parsed.state !== "string" ||
+      !parsed.state ||
+      typeof parsed.returnTo !== "string" ||
+      typeof parsed.expiresAt !== "number" ||
+      !(parsed.expiresAt > Date.now())
+    ) {
+      return null;
+    }
+    return { state: parsed.state, returnTo: parsed.returnTo, expiresAt: parsed.expiresAt };
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
 export function registerAuth(app: Express): void {
   const workosEnabled = process.env.AUTH_PROVIDER === "workos";
   const loginPath = workosEnabled ? "/auth/workos" : "/auth/google";
@@ -293,10 +353,18 @@ export function registerAuth(app: Express): void {
       res.redirect("/");
       return;
     }
-    const returnTo = typeof req.query.returnTo === "string" && req.query.returnTo.startsWith("/")
-      ? req.query.returnTo
-      : "/";
-    const redirectUri = `${resolveAppOrigin(req)}/auth/google/callback`;
+    const origin = resolveAppOrigin(req);
+    const secure = origin.startsWith("https://");
+    const returnTo = localReturnPath(req.query.returnTo, origin);
+    const state = crypto.randomBytes(24).toString("base64url");
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    res.cookie(
+      googleLoginCookieName(secure),
+      signGoogleLoginFlow({ state, returnTo, expiresAt: Date.now() + GOOGLE_LOGIN_TTL_MS }),
+      { path: "/", httpOnly: true, secure, sameSite: "lax", maxAge: GOOGLE_LOGIN_TTL_MS },
+    );
+    const redirectUri = `${origin}/auth/google/callback`;
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -304,24 +372,44 @@ export function registerAuth(app: Express): void {
       scope: "openid email profile",
       include_granted_scopes: "true",
       prompt: "select_account",
-      state: returnTo,
+      state,
     });
     res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
   });
 
   // Google OAuth callback
   app.get("/auth/google/callback", async (req: Request, res: Response) => {
-    const code = typeof req.query.code === "string" ? req.query.code : "";
-    const state = typeof req.query.state === "string" && req.query.state.startsWith("/") ? req.query.state : "/";
-    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-    if (!code || !clientId || !clientSecret) {
-      res.status(400).send("Missing OAuth code or configuration.");
+    const origin = resolveAppOrigin(req);
+    const secure = origin.startsWith("https://");
+    const cookieName = googleLoginCookieName(secure);
+    const cookieOptions = { path: "/", httpOnly: true, secure, sameSite: "lax" as const };
+    const cookies = parseCookies(req.headers.cookie);
+    const flow = verifyGoogleLoginFlow(cookies[cookieName]);
+    res.set("Cache-Control", "no-store");
+    res.set("Referrer-Policy", "no-referrer");
+    res.clearCookie(cookieName, cookieOptions);
+
+    if (typeof req.query.error === "string" && req.query.error.trim()) {
+      res.status(400).send("Google sign-in was cancelled or denied. Start sign-in again.");
       return;
     }
 
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const returnedState = typeof req.query.state === "string" ? req.query.state : "";
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+    if (!clientId || !clientSecret) {
+      res.status(400).send("Missing OAuth configuration.");
+      return;
+    }
+    if (!code || !flow || !returnedState || !timingSafeStringEqual(returnedState, flow.state)) {
+      res.status(400).send("Sign-in expired or could not be verified. Start sign-in again.");
+      return;
+    }
+    const returnTo = localReturnPath(flow.returnTo, origin);
+
     try {
-      const redirectUri = `${resolveAppOrigin(req)}/auth/google/callback`;
+      const redirectUri = `${origin}/auth/google/callback`;
       const tokenResp = await fetch("https://oauth2.googleapis.com/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -332,6 +420,7 @@ export function registerAuth(app: Express): void {
           redirect_uri: redirectUri,
           grant_type: "authorization_code",
         }),
+        signal: AbortSignal.timeout(12_000),
       });
       const tokenJson = (await tokenResp.json()) as {
         id_token?: string;
@@ -352,14 +441,19 @@ export function registerAuth(app: Express): void {
         setStaffGmailAccessToken(user.email, tokenJson.access_token, Number(tokenJson.expires_in) || 3500);
       }
 
-      startSession(res, { ...user, mode: "google_oauth" }, resolveAppOrigin(req).startsWith("https://"));
-      res.redirect(state);
+      startSession(res, { ...user, mode: "google_oauth" }, secure);
+      res.redirect(returnTo);
     } catch {
       res.status(500).send("OAuth callback error.");
     }
   });
 
   app.post("/auth/logout", (req: Request, res: Response) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieUser = verifySessionToken(cookies[COOKIE_NAME]);
+    if (cookieUser?.email) {
+      staffGmailTokens.delete(cookieUser.email.trim().toLowerCase());
+    }
     const isHttps = resolveAppOrigin(req).startsWith("https://");
     res.setHeader(
       "Set-Cookie",

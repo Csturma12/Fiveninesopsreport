@@ -417,10 +417,24 @@ export function shipmentToLoadEntry(s: OpsShipment): LoadEntry {
   };
 }
 
+export function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function openPrintableHtmlWindow(title: string, htmlDocument: string): boolean {
   if (typeof window === "undefined") return false;
-  const w = window.open("", "_blank", "noopener,noreferrer,width=900,height=760");
+  const w = window.open("", "_blank", "width=900,height=760");
   if (!w) return false;
+  try {
+    w.opener = null;
+  } catch {
+    // Ignore read-only opener stubs in restricted environments
+  }
   w.document.open();
   w.document.write(htmlDocument);
   w.document.title = title;

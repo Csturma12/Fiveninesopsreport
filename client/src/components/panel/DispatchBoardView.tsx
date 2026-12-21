@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { insertGmailReply } from "./extensionBridge";
 import { panelFetchJson, type PanelApiContext } from "./panelApi";
-import { openPrintableHtmlWindow, type LiveOpsShipment } from "./panelTypes";
+import { escapeHtml, openPrintableHtmlWindow, type LiveOpsShipment } from "./panelTypes";
 
 interface DispatchBoardViewProps {
   shipments: OpsShipment[];
@@ -39,6 +39,19 @@ const STAGE_BUCKETS: StageBucket[] = [
   "Delivered",
   "Cancelled",
 ];
+
+const CHECK_CALL_STATUS_OPTIONS = ["Committed", "Dispatched", "In Transit", "Delivered", "Canceled"] as const;
+
+function defaultCheckStatus(s: OpsShipment): string {
+  return s.stage === "Needs truck" ? "Dispatched" : s.rawStatus || "In Transit";
+}
+
+function omitKey<T>(rec: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in rec)) return rec;
+  const next = { ...rec };
+  delete next[key];
+  return next;
+}
 
 function isLoadCancelled(s: LiveOpsShipment): boolean {
   return s.stage === "Cancelled" || /cancel/i.test(String(s.rawStatus || ""));
@@ -84,26 +97,31 @@ function buildFallbackRateCon(s: OpsShipment): { summaryText: string; printableH
       : `Instructions: MacroPoint tracking & signed POD required within 24 hrs of delivery.`,
   ].join("\n");
 
+  const esc = escapeHtml;
   const stopsHtml = s.stops
     .map(
       (st, idx) =>
-        `<tr><td>${idx + 1}. ${st.stopType}</td><td><strong>${st.companyName}</strong><br/>${st.streetAddress ? `${st.streetAddress}, ` : ""}${st.city}, ${st.state} ${st.zipCode}</td><td>${st.readyDate} (${st.timeOpen}–${st.timeClose})</td></tr>`,
+        `<tr><td>${idx + 1}. ${esc(st.stopType)}</td><td><strong>${esc(st.companyName)}</strong><br/>${st.streetAddress ? `${esc(st.streetAddress)}, ` : ""}${esc(st.city)}, ${esc(st.state)} ${esc(st.zipCode)}</td><td>${esc(st.readyDate)} (${esc(st.timeOpen)}–${esc(st.timeClose)})</td></tr>`,
     )
     .join("");
 
-  const printableHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>RateCon #${s.id}</title>
+  const commoditiesHtml = s.commodities
+    .map((c) => `${esc(c.piecesTotal)} ${esc(c.packagingType)} ${esc(c.description)} (${esc(c.weightTotal.toLocaleString())} lbs)`)
+    .join("; ");
+
+  const printableHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>RateCon #${esc(s.id)}</title>
   <style>body{font-family:system-ui,-apple-system,sans-serif;padding:28px;color:#111827;font-size:13px}
   h1{margin:0 0 4px;font-size:20px}table{width:100%;border-collapse:collapse;margin-top:14px}
   th,td{border:1px solid #cbd5e1;padding:8px;text-align:left}th{background:#f1f5f9;font-size:11px;text-transform:uppercase}
   .bar{height:4px;background:linear-gradient(90deg,#12345a 0%,#1768b2 48%,#21b975 82%,#66d9a2 100%);margin-bottom:16px}
   .box{background:#f8fafc;border:1px solid #cbd5e1;padding:12px;border-radius:8px;margin-top:12px}</style></head>
-  <body><div class="bar"></div><h1>Carrier Rate Confirmation · Load #${s.id}</h1>
-  <div>Five Nines / Primary Freight · PO: <strong>${s.po || "TBD"}</strong> · BOL: <strong>${s.bol || "TBD"}</strong></div>
-  <div class="box"><strong>Carrier:</strong> ${s.carrier || "TBD"} ${s.mc ? `(MC ${s.mc})` : ""} &nbsp;|&nbsp;
-  <strong>Equipment:</strong> ${s.equip} &nbsp;|&nbsp; <strong>Carrier Linehaul Pay:</strong> $${(s.buy || 0).toLocaleString()}</div>
+  <body><div class="bar"></div><h1>Carrier Rate Confirmation · Load #${esc(s.id)}</h1>
+  <div>Five Nines / Primary Freight · PO: <strong>${esc(s.po || "TBD")}</strong> · BOL: <strong>${esc(s.bol || "TBD")}</strong></div>
+  <div class="box"><strong>Carrier:</strong> ${esc(s.carrier || "TBD")} ${s.mc ? `(MC ${esc(s.mc)})` : ""} &nbsp;|&nbsp;
+  <strong>Equipment:</strong> ${esc(s.equip)} &nbsp;|&nbsp; <strong>Carrier Linehaul Pay:</strong> $${esc((s.buy || 0).toLocaleString())}</div>
   <table><thead><tr><th>Stop</th><th>Facility &amp; Address</th><th>Window</th></tr></thead><tbody>${stopsHtml}</tbody></table>
-  <div class="box"><strong>Commodity:</strong> ${s.commodities.map((c) => `${c.piecesTotal} ${c.packagingType} ${c.description} (${c.weightTotal.toLocaleString()} lbs)`).join("; ")}<br/>
-  <strong>Instructions:</strong> ${s.operationalNote || "Driver must accept MacroPoint tracking and submit clean signed POD upon delivery."}</div>
+  <div class="box"><strong>Commodity:</strong> ${commoditiesHtml}<br/>
+  <strong>Instructions:</strong> ${esc(s.operationalNote || "Driver must accept MacroPoint tracking and submit clean signed POD upon delivery.")}</div>
   <script>window.onload=()=>setTimeout(()=>window.print(),250);</script></body></html>`;
 
   return { summaryText, printableHtml };
@@ -155,16 +173,21 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
   const cycleRateconStatus = async (s: LiveOpsShipment) => {
     const cur = String(s.rateconStatus || "Not Sent").toLowerCase();
     const next = cur === "not sent" || cur === "drafted" ? "Sent" : cur === "sent" ? "Signed" : "Not Sent";
-    const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
-      `/api/loads/${encodeURIComponent(s.id)}/ratecon-status`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ rateconStatus: next }),
-      },
-      apiCtx,
-    );
-    onToast(data.message || `RateCon → ${next} on #${s.id}`, ok && data.ok !== false ? "ok" : "error");
-    await onRefresh();
+    try {
+      const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        `/api/loads/${encodeURIComponent(s.id)}/ratecon-status`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ rateconStatus: next }),
+        },
+        apiCtx,
+      );
+      const saved = ok && data.ok !== false;
+      onToast(data.message || `RateCon → ${next} on #${s.id}`, saved ? "ok" : "error");
+      if (saved) await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to update RateCon status on #${s.id}`, "error");
+    }
   };
 
   const submitFullShipmentEdit = async (s: LiveOpsShipment) => {
@@ -192,8 +215,19 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
         },
         apiCtx,
       );
-      onToast(data.message || `Saved Load #${s.id} & synced live to TAI`, ok && data.ok !== false ? "ok" : "error");
-      await onRefresh();
+      const saved = ok && data.ok !== false;
+      onToast(data.message || (saved ? `Saved Load #${s.id} & synced live to TAI` : `Failed to save Load #${s.id}`), saved ? "ok" : "error");
+      if (saved) {
+        setCarrierSel((prev) => omitKey(prev, s.id));
+        setBuySel((prev) => omitKey(prev, s.id));
+        setSellSel((prev) => omitKey(prev, s.id));
+        setRefPo((prev) => omitKey(prev, s.id));
+        setRefBol((prev) => omitKey(prev, s.id));
+        setRefPro((prev) => omitKey(prev, s.id));
+        await onRefresh();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to save Load #${s.id}`, "error");
     } finally {
       setBusyLoadId(null);
     }
@@ -202,7 +236,7 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
   const submitCheckCall = async (s: OpsShipment) => {
     setBusyLoadId(s.id);
     try {
-      const statusVal = checkStatus[s.id] ?? (s.stage === "Needs truck" ? "Dispatched" : s.rawStatus || "In Transit");
+      const statusVal = checkStatus[s.id] ?? defaultCheckStatus(s);
       const locVal = checkLocation[s.id] ?? s.location;
       const etaVal = checkEta[s.id] ?? "";
       const noteVal = checkNote[s.id] ?? "";
@@ -225,8 +259,13 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
         return;
       }
       onToast(data.message || `Logged check call on #${s.id} (${statusVal})`, "ok");
-      setCheckNote((prev) => ({ ...prev, [s.id]: "" }));
+      setCheckStatus((prev) => omitKey(prev, s.id));
+      setCheckLocation((prev) => omitKey(prev, s.id));
+      setCheckEta((prev) => omitKey(prev, s.id));
+      setCheckNote((prev) => omitKey(prev, s.id));
       await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Check call failed on #${s.id}`, "error");
     } finally {
       setBusyLoadId(null);
     }
@@ -258,7 +297,12 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
         return;
       }
       onToast(data.message || `Updated references on #${s.id}`, "ok");
+      setRefPo((prev) => omitKey(prev, s.id));
+      setRefBol((prev) => omitKey(prev, s.id));
+      setRefPro((prev) => omitKey(prev, s.id));
       await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Could not update references on #${s.id}`, "error");
     } finally {
       setBusyLoadId(null);
     }
@@ -277,8 +321,15 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
         },
         apiCtx,
       );
-      onToast(data.message || `Updated carrier on #${s.id}`, ok && data.ok !== false ? "ok" : "error");
-      await onRefresh();
+      const saved = ok && data.ok !== false;
+      onToast(data.message || (saved ? `Updated carrier on #${s.id}` : `Failed to update carrier on #${s.id}`), saved ? "ok" : "error");
+      if (saved) {
+        setCarrierSel((prev) => omitKey(prev, s.id));
+        setBuySel((prev) => omitKey(prev, s.id));
+        await onRefresh();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to update carrier on #${s.id}`, "error");
     } finally {
       setBusyLoadId(null);
     }
@@ -307,7 +358,10 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
   const handlePrintRateCon = async (s: OpsShipment) => {
     const doc = await fetchRateConDoc(s);
     const opened = openPrintableHtmlWindow(`RateCon #${s.id}`, doc.printableHtml);
-    onToast(opened ? `Opened printable RateCon for #${s.id}` : "Pop-up blocked — use Insert RateCon into Gmail Reply");
+    onToast(
+      opened ? `Opened printable RateCon for #${s.id}` : "Pop-up blocked — use Insert RateCon into Gmail Reply",
+      opened ? "ok" : "error",
+    );
   };
 
   const handleInsertRateConReply = async (s: OpsShipment) => {
@@ -575,17 +629,24 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
                         Check Call &amp; Tracking
                       </div>
                       <div className="grid grid-cols-12 gap-1.5">
-                        <select
-                          value={checkStatus[s.id] ?? (s.rawStatus || "In Transit")}
-                          onChange={(e) => setCheckStatus({ ...checkStatus, [s.id]: e.target.value })}
-                          className="pf-input col-span-5 text-[11px]"
-                        >
-                          <option value="Committed">Needs Truck</option>
-                          <option value="Dispatched">Dispatched</option>
-                          <option value="In Transit">In Transit</option>
-                          <option value="Delivered">Delivered</option>
-                          <option value="Canceled">Canceled</option>
-                        </select>
+                        {(() => {
+                          const selectedStatus = checkStatus[s.id] ?? defaultCheckStatus(s);
+                          const hasOption = (CHECK_CALL_STATUS_OPTIONS as readonly string[]).includes(selectedStatus);
+                          return (
+                            <select
+                              value={selectedStatus}
+                              onChange={(e) => setCheckStatus({ ...checkStatus, [s.id]: e.target.value })}
+                              className="pf-input col-span-5 text-[11px]"
+                            >
+                              {!hasOption && <option value={selectedStatus}>{selectedStatus}</option>}
+                              <option value="Committed">Needs Truck</option>
+                              <option value="Dispatched">Dispatched</option>
+                              <option value="In Transit">In Transit</option>
+                              <option value="Delivered">Delivered</option>
+                              <option value="Canceled">Canceled</option>
+                            </select>
+                          );
+                        })()}
                         <input
                           value={checkLocation[s.id] ?? s.location}
                           onChange={(e) => setCheckLocation({ ...checkLocation, [s.id]: e.target.value })}
@@ -632,6 +693,12 @@ export const DispatchBoardView: React.FC<DispatchBoardViewProps> = ({
                         className="pf-input text-[11px]"
                       >
                         <option value="">— Unassigned —</option>
+                        {s.carrier &&
+                          !carriers.slice(0, 200).some((c) => c.name === s.carrier) && (
+                            <option value={s.carrier}>
+                              {s.carrier} {s.mc ? `(MC ${s.mc})` : ""}
+                            </option>
+                          )}
                         {carriers.slice(0, 200).map((c) => (
                           <option key={`${c.name}-${c.taiMasterId || c.mc}`} value={c.name}>
                             {c.name} {c.mc ? `(MC ${c.mc})` : ""}

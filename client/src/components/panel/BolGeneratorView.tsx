@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { LoadEntry } from "@shared/load-entry";
 import type { OpsShipment } from "@shared/tai-webhook-schema";
 import { Printer, RefreshCw, Reply } from "lucide-react";
 import { insertGmailReply } from "./extensionBridge";
 import { panelFetchJson, type PanelApiContext } from "./panelApi";
-import { openPrintableHtmlWindow } from "./panelTypes";
+import { escapeHtml, openPrintableHtmlWindow } from "./panelTypes";
 
 interface BolGeneratorViewProps {
   shipments: OpsShipment[];
@@ -33,6 +33,29 @@ interface BolFields {
   totalWeightLbs: number;
   hazmat: boolean;
   specialInstructions: string;
+}
+
+function createEmptyBolFields(bolNumber = ""): BolFields {
+  return {
+    bolNumber,
+    poNumber: "",
+    shipDate: new Date().toISOString().slice(0, 10),
+    carrierName: "",
+    trailerType: "",
+    shipperName: "",
+    shipperAddress: "",
+    shipperCityStateZip: "",
+    shipperContact: "",
+    consigneeName: "",
+    consigneeAddress: "",
+    consigneeCityStateZip: "",
+    consigneeContact: "",
+    commodityLines: "",
+    totalPieces: 0,
+    totalWeightLbs: 0,
+    hazmat: false,
+    specialInstructions: "",
+  };
 }
 
 function hydrateFromLoadEntry(entry: LoadEntry): BolFields {
@@ -90,8 +113,7 @@ function hydrateFromShipment(s: OpsShipment): BolFields {
 }
 
 function renderBolPrintableHtml(f: BolFields): string {
-  const esc = (v: string) =>
-    v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const esc = escapeHtml;
   const linesHtml = f.commodityLines
     .split(/\r?\n/)
     .filter(Boolean)
@@ -136,6 +158,12 @@ function buildBolSummaryText(f: BolFields): string {
     .join("\n");
 }
 
+function toFiniteNumber(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 function mapServerBolFields(raw: Record<string, unknown>, prev: BolFields): BolFields {
   const shipperObj =
     raw.shipper && typeof raw.shipper === "object" ? (raw.shipper as Record<string, unknown>) : null;
@@ -144,6 +172,8 @@ function mapServerBolFields(raw: Record<string, unknown>, prev: BolFields): BolF
   const rawCommodities = Array.isArray(raw.commodities)
     ? (raw.commodities as Array<Record<string, unknown>>)
     : null;
+  const parsedPieces = toFiniteNumber(raw.totalPieces);
+  const parsedWeight = toFiniteNumber(raw.totalWeight ?? raw.totalWeightLbs);
 
   return {
     bolNumber: String(raw.bolNumber || prev.bolNumber),
@@ -181,8 +211,8 @@ function mapServerBolFields(raw: Record<string, unknown>, prev: BolFields): BolF
           )
           .join("\n")
       : String(raw.commodityLines ?? prev.commodityLines),
-    totalPieces: Number(raw.totalPieces ?? prev.totalPieces) || prev.totalPieces,
-    totalWeightLbs: Number(raw.totalWeight ?? raw.totalWeightLbs ?? prev.totalWeightLbs) || prev.totalWeightLbs,
+    totalPieces: parsedPieces !== null ? parsedPieces : prev.totalPieces,
+    totalWeightLbs: parsedWeight !== null ? parsedWeight : prev.totalWeightLbs,
     hazmat: rawCommodities
       ? rawCommodities.some((c) => Boolean(c.hazardousMaterial))
       : Boolean(raw.hazmat ?? prev.hazmat),
@@ -200,42 +230,54 @@ export const BolGeneratorView: React.FC<BolGeneratorViewProps> = ({
   const [selectedLoadId, setSelectedLoadId] = useState<string>(initialShipmentId || "");
   const [loading, setLoading] = useState(false);
   const [serverHtml, setServerHtml] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
   const [fields, setFields] = useState<BolFields>(() => {
     if (initialShipmentId) {
       const found = shipments.find((s) => s.id === initialShipmentId);
       if (found) return hydrateFromShipment(found);
+      return createEmptyBolFields(initialShipmentId);
     }
     return hydrateFromLoadEntry(builderEntry);
   });
 
   const hydrateFromServerOrLocal = async (shipmentId: string) => {
+    const seq = ++requestSeqRef.current;
     setSelectedLoadId(shipmentId);
     setServerHtml(null);
     if (!shipmentId) {
+      setLoading(false);
       setFields(hydrateFromLoadEntry(builderEntry));
       return;
     }
     const localMatch = shipments.find((s) => s.id === shipmentId);
-    if (localMatch) {
-      setFields(hydrateFromShipment(localMatch));
-    }
+    const baseFields = localMatch ? hydrateFromShipment(localMatch) : createEmptyBolFields(shipmentId);
+    setFields(baseFields);
     setLoading(true);
     try {
       const { ok, data } = await panelFetchJson<{
         ok?: boolean;
         fields?: Record<string, unknown>;
         printableHtml?: string;
+        message?: string;
       }>(`/api/loads/${encodeURIComponent(shipmentId)}/bol`, { method: "GET" }, apiCtx);
+      if (seq !== requestSeqRef.current) return;
       if (ok && data.ok !== false) {
         if (data.fields && typeof data.fields === "object") {
-          setFields((prev) => mapServerBolFields(data.fields!, prev));
+          setFields(mapServerBolFields(data.fields, baseFields));
         }
         if (data.printableHtml) {
           setServerHtml(data.printableHtml);
         }
+      } else {
+        onToast(data.message || `Could not fetch BOL fields for #${shipmentId}.`, "error");
       }
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      onToast(err instanceof Error ? err.message : `Failed to load BOL for #${shipmentId}.`, "error");
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -243,6 +285,9 @@ export const BolGeneratorView: React.FC<BolGeneratorViewProps> = ({
     if (initialShipmentId) {
       void hydrateFromServerOrLocal(initialShipmentId);
     }
+    return () => {
+      requestSeqRef.current += 1;
+    };
   }, [initialShipmentId]);
 
   const updateField = <K extends keyof BolFields>(key: K, val: BolFields[K]) => {

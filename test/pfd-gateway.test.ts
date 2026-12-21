@@ -331,6 +331,27 @@ test("allows /api/loads and /api/outlook data routes while explicitly blocking /
     assert.equal(blockedAuthUrl.status, 404);
     const blockedCallback = await fetch(`${base}/api/pfd/outlook/auth-callback?code=abc`);
     assert.equal(blockedCallback.status, 404);
+
+    // Percent-encoded blocklist bypasses and malformed/control encodings must never reach upstream.
+    const rawRequestStatus = (rawPath: string) =>
+      new Promise<number>((resolve, reject) => {
+        const { hostname, port } = new URL(base);
+        const req = http.request({ hostname, port, path: rawPath }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on("error", reject);
+        req.end();
+      });
+    assert.equal(await rawRequestStatus("/api/pfd/outlook/auth%2durl"), 404);
+    assert.equal(await rawRequestStatus("/api/pfd/outlook/%61uth-callback"), 404);
+    assert.equal(await rawRequestStatus("/api/pfd/%61uth/me"), 404);
+    assert.equal(await rawRequestStatus("/api/pfd/outlook/auth%ZZ"), 400);
+    assert.equal(await rawRequestStatus("/api/pfd/outlook/messages%0a"), 400);
+    assert.equal(isBlockedPfdApiPath("/api/outlook/auth%2durl"), true);
+    assert.equal(isBlockedPfdApiPath("/api/outlook/%61uth-callback"), true);
+    assert.equal(isKnownPfdApiPath("/api/outlook/auth%2durl"), false);
+    assert.equal(isKnownPfdApiPath("/api/outlook/%61uth-callback"), false);
     assert.equal(seen.length, 0);
 
     const allowedOutlook = await fetch(`${base}/api/pfd/outlook/messages`);
@@ -338,4 +359,78 @@ test("allows /api/loads and /api/outlook data routes while explicitly blocking /
     assert.equal(seen.length, 1);
     assert.equal(seen[0].url, "/api/outlook/messages");
   });
+});
+
+test("redirect cancels unread upstream body promptly and does not leak headers onto 502", async () => {
+  const cancelled: string[] = [];
+  let mode: "redirect" | "304" | "head" = "redirect";
+  const makeStream = (label: string) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("never-read"));
+      },
+      cancel() {
+        cancelled.push(label);
+      },
+    });
+
+  const app = express();
+  app.use((req, _res, next) => {
+    req.staffUser = { email: "chriss@primarycompanies.com", name: "Chris", mode: "google_oauth" };
+    next();
+  });
+  registerPfdGateway(app, {
+    env: { PFD_BASE_URL: "https://dashboard.example.com", PFD_GATEWAY_TOKEN: TOKEN },
+    fetchImpl: async () => {
+      if (mode === "redirect") {
+        return new Response(makeStream("redirect"), {
+          status: 302,
+          headers: {
+            location: "/auth/google",
+            "content-type": "text/event-stream",
+            "content-disposition": 'attachment; filename="leak.csv"',
+            etag: '"leak-etag"',
+            "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+            "x-shipments-version": "99",
+          },
+        });
+      }
+      if (mode === "304") {
+        return {
+          status: 304,
+          headers: new Headers({ etag: '"v1"' }),
+          body: makeStream("304"),
+        } as unknown as Response;
+      }
+      return new Response(makeStream("head"), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+
+  const server = http.createServer(app);
+  const base = await listen(server);
+  try {
+    const redir = await fetch(`${base}/api/pfd/shipments`, { redirect: "manual" });
+    assert.equal(redir.status, 502);
+    assert.match(String(redir.headers.get("content-type")), /application\/json/);
+    assert.equal(redir.headers.get("location"), null);
+    assert.equal(redir.headers.get("content-disposition"), null);
+    assert.notEqual(redir.headers.get("etag"), '"leak-etag"');
+    assert.equal(redir.headers.get("last-modified"), null);
+    assert.equal(redir.headers.get("x-shipments-version"), null);
+    assert.equal((await redir.json()).ok, false);
+
+    mode = "304";
+    const notMod = await fetch(`${base}/api/pfd/shipments`);
+    assert.equal(notMod.status, 304);
+    assert.equal(notMod.headers.get("etag"), '"v1"');
+
+    mode = "head";
+    const headRes = await fetch(`${base}/api/pfd/shipments`, { method: "HEAD" });
+    assert.equal(headRes.status, 200);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(cancelled, ["redirect", "304", "head"]);
+  } finally {
+    server.close();
+  }
 });

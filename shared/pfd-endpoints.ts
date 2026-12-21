@@ -65,3 +65,10 @@ export const PFD_ALLOWED_PATH_PREFIXES = [
 ] as const;
 
 export const PFD_API_PREFIXES = PFD_ALLOWED_PATH_PREFIXES;
+
+export const PFD_BLOCKED_PATH_PREFIXES = [
+  "/api/auth",
+  "/api/portal",
+  "/api/webhooks",
+  "/api/outlook/auth-",
+] as const;

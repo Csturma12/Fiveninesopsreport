@@ -16,18 +16,33 @@ interface RatesViewProps {
   onToast: (msg: string, kind?: "ok" | "error") => void;
 }
 
+function matchesStateToken(location: string, stateCode: string): boolean {
+  if (!stateCode) return true;
+  if (!/^[A-Z]{2}$/.test(stateCode)) return false;
+  const upper = location.trim().toUpperCase();
+  const re = new RegExp(`(?:,\\s*|\\s)${stateCode}(?:\\s+\\d{5}(?:-\\d{4})?)?(?:,\\s*USA?)?$|^${stateCode}$`);
+  return re.test(upper);
+}
+
+function formatStopLocation(stop?: { city?: string; state?: string; zipCode?: string }): string {
+  if (!stop) return "";
+  const city = (stop.city || "").trim();
+  const stZip = [stop.state?.trim(), stop.zipCode?.trim()].filter(Boolean).join(" ");
+  return [city, stZip].filter(Boolean).join(", ");
+}
+
 function buildLocalFallbackEstimate(
   shipments: OpsShipment[],
   origin: string,
   destination: string,
   equipmentType: string,
 ): LaneRateEstimateResult {
-  const oState = origin.trim().toUpperCase().match(/\b([A-Z]{2})\b/)?.[1] || "";
-  const dState = destination.trim().toUpperCase().match(/\b([A-Z]{2})\b/)?.[1] || "";
+  const oState = parseLocationInput(origin).state;
+  const dState = parseLocationInput(destination).state;
 
   const matched = shipments.filter((s) => {
-    const oOk = !oState || s.origin.toUpperCase().includes(oState);
-    const dOk = !dState || s.dest.toUpperCase().includes(dState);
+    const oOk = !oState || matchesStateToken(s.origin, oState);
+    const dOk = !dState || matchesStateToken(s.dest, dState);
     return oOk && dOk && s.sell > 0;
   });
 
@@ -70,14 +85,15 @@ function parseLocationInput(raw: string): { city: string; state: string; zipCode
     const known = lookupZipCityState(zipMatch[1]);
     if (known) return { city: known.city, state: known.state, zipCode: zipMatch[1] };
   }
-  const stMatch = trimmed.toUpperCase().match(/\b([A-Z]{2})\b/);
+  const stMatch = trimmed.toUpperCase().match(/(?:,\s*|\s|^)([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?(?:,\s*USA?)?|\s*$)/);
   const cityPart = trimmed
     .replace(/\b\d{5}(-\d{4})?\b/g, "")
-    .replace(/,\s*[A-Za-z]{2}\b/, "")
+    .replace(/,\s*USA?$/i, "")
+    .replace(/(?:,\s*|\s+)[A-Za-z]{2}\s*$/, "")
     .trim();
   return {
-    city: cityPart || "Houston",
-    state: stMatch?.[1] || "TX",
+    city: stMatch && cityPart.toUpperCase() === stMatch[1] ? "" : cityPart,
+    state: stMatch?.[1] || "",
     zipCode: zipMatch?.[1] || "",
   };
 }
@@ -94,20 +110,15 @@ export const RatesView: React.FC<RatesViewProps> = ({
   const firstStop = builderEntry.stops[0];
   const lastStop = builderEntry.stops[builderEntry.stops.length - 1];
 
-  const [origin, setOrigin] = useState(
-    firstStop ? `${firstStop.city}, ${firstStop.state} ${firstStop.zipCode}`.trim() : "Beaver Falls, PA 15010",
-  );
-  const [destination, setDestination] = useState(
-    lastStop ? `${lastStop.city}, ${lastStop.state} ${lastStop.zipCode}`.trim() : "Lithonia, GA 30058",
-  );
+  const [origin, setOrigin] = useState(() => formatStopLocation(firstStop));
+  const [destination, setDestination] = useState(() => formatStopLocation(lastStop));
   const [equipmentType, setEquipmentType] = useState(builderEntry.equipment.trailerType || "48 ft Flatbed | Tarp");
   const [weightLbs, setWeightLbs] = useState(
     builderEntry.items.reduce((sum, i) => sum + i.weightTotal, 0) || 40000,
   );
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<LaneRateEstimateResult | null>(() =>
-    buildLocalFallbackEstimate(shipments, "Beaver Falls, PA 15010", "Lithonia, GA 30058", "48 ft Flatbed | Tarp"),
-  );
+  const [usingFallback, setUsingFallback] = useState(false);
+  const [result, setResult] = useState<LaneRateEstimateResult | null>(null);
 
   const runEstimate = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -115,10 +126,14 @@ export const RatesView: React.FC<RatesViewProps> = ({
       onToast("Enter both Origin and Destination city/state or ZIP.", "error");
       return;
     }
+    const oParsed = parseLocationInput(origin);
+    const dParsed = parseLocationInput(destination);
+    if ((!oParsed.state && !oParsed.zipCode) || (!dParsed.state && !dParsed.zipCode)) {
+      onToast("Include a valid 2-letter state code or 5-digit ZIP for both Origin and Destination.", "error");
+      return;
+    }
     setLoading(true);
     try {
-      const oParsed = parseLocationInput(origin);
-      const dParsed = parseLocationInput(destination);
       const { ok, data } = await panelFetchJson<Partial<LaneRateEstimateResult> & { message?: string }>(
         "/api/rates/estimate",
         {
@@ -143,6 +158,7 @@ export const RatesView: React.FC<RatesViewProps> = ({
       );
 
       if (ok && typeof data.targetSell === "number") {
+        setUsingFallback(false);
         setResult({
           ok: true,
           useDatLane: false,
@@ -158,10 +174,14 @@ export const RatesView: React.FC<RatesViewProps> = ({
           recentMatches: Array.isArray(data.recentMatches) ? data.recentMatches : [],
         });
       } else {
+        setUsingFallback(true);
         setResult(buildLocalFallbackEstimate(shipments, origin, destination, equipmentType));
+        onToast(data.message || "Rate API unavailable — showing local historical fallback estimate.", "error");
       }
     } catch {
+      setUsingFallback(true);
       setResult(buildLocalFallbackEstimate(shipments, origin, destination, equipmentType));
+      onToast("Rate API unavailable — showing local historical fallback estimate.", "error");
     } finally {
       setLoading(false);
     }
@@ -175,7 +195,6 @@ export const RatesView: React.FC<RatesViewProps> = ({
       equipmentType,
       estMiles: result.estMiles,
       linehaulRate: result.targetSell,
-      fuelSurcharge: 0,
     });
     onToast(`Sent $${result.targetSell.toLocaleString()} target lane rate to Formal Quote Builder`);
     onNavigate("quote-builder");
@@ -189,8 +208,8 @@ export const RatesView: React.FC<RatesViewProps> = ({
     if (nextStops[0]) {
       nextStops[0] = {
         ...nextStops[0],
-        city: oParsed.city,
-        state: oParsed.state,
+        city: oParsed.city || nextStops[0].city,
+        state: oParsed.state || nextStops[0].state,
         zipCode: oParsed.zipCode || nextStops[0].zipCode,
       };
     }
@@ -198,8 +217,8 @@ export const RatesView: React.FC<RatesViewProps> = ({
       const lastIdx = nextStops.length - 1;
       nextStops[lastIdx] = {
         ...nextStops[lastIdx],
-        city: dParsed.city,
-        state: dParsed.state,
+        city: dParsed.city || nextStops[lastIdx].city,
+        state: dParsed.state || nextStops[lastIdx].state,
         zipCode: dParsed.zipCode || nextStops[lastIdx].zipCode,
       };
     }
@@ -318,6 +337,18 @@ export const RatesView: React.FC<RatesViewProps> = ({
           className="p-2.5 rounded-xl space-y-2.5"
           style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)" }}
         >
+          {usingFallback && (
+            <div
+              className="px-2 py-1.5 rounded-lg text-[10px] font-semibold"
+              style={{
+                background: "var(--pf-warning-dim)",
+                color: "var(--pf-warning)",
+                border: "1px solid var(--pf-warning)",
+              }}
+            >
+              ⚠ Local fallback estimate — live /api/rates/estimate request failed.
+            </div>
+          )}
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-semibold">
               Sample Size: <strong className="font-mono">{result.sampleSize}</strong> TAI loads
