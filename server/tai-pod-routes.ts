@@ -107,7 +107,7 @@ export function createPodUploadHandler(options: PodUploadRouteOptions = {}): Req
     for (const em of store.crucialEmails) {
       if (em.loadId === shipment.id && em.diffType === "missing_pod") em.applied = true;
     }
-    store.webhookLogs.unshift({
+    store.pushWebhookLog({
       id: `pod-${Date.now()}`,
       timestamp: new Date().toISOString(),
       type: "DocumentAttachments",

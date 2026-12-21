@@ -146,18 +146,30 @@ async function verifyCarrierReadBack(
       continue;
     }
     if (isTaiAuthFailureStatus(res.status)) {
+      await res.body?.cancel().catch(() => {});
       // Stop immediately on 401/403 — never keep polling TAI with rejected credentials
       return { verified: false, taiBuy: 0, status: res.status, authFailed: true };
     }
-    const body = res.ok ? ((await res.json()) as { carrierList?: Array<Record<string, unknown>> }) : null;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      last = { verified: false, taiBuy: 0, status: res.status };
+      continue;
+    }
+    let body: { carrierList?: Array<Record<string, unknown>> } | null = null;
+    try {
+      body = (await res.json()) as { carrierList?: Array<Record<string, unknown>> };
+    } catch {
+      last = { verified: false, taiBuy: 0, status: res.status };
+      continue;
+    }
     const leg = Array.isArray(body?.carrierList)
-      ? body!.carrierList.find(
+      ? body.carrierList.find(
           (c) => Number(c?.carrierMasterId) === row.carrier_master_id && c?.transitType === "Linehaul",
         )
       : undefined;
     const taiBuy = Number(leg?.buy ?? 0) || 0;
     const requested = Number(row.buy_rate ?? 0);
-    const verified = Boolean(res.ok && leg && (!(requested > 0) || Math.abs(taiBuy - requested) < 0.01));
+    const verified = Boolean(leg && (!(requested > 0) || Math.abs(taiBuy - requested) < 0.01));
     last = { verified, taiBuy, status: res.status };
     if (verified) return last;
   }
@@ -514,6 +526,19 @@ export function pollerConfigStatus() {
   return { enabled, scope, halted: pollerHalted, haltReason: pollerHaltReason };
 }
 
+let cachedPollerDb: { key: string; client: SupabaseClient } | null = null;
+
+function getPollerSupabaseClient(sbUrl: string, sbKey: string): SupabaseClient {
+  const key = `${sbUrl}|${sbKey}`;
+  if (!cachedPollerDb || cachedPollerDb.key !== key) {
+    cachedPollerDb = {
+      key,
+      client: createClient(sbUrl, sbKey, { auth: { persistSession: false } }),
+    };
+  }
+  return cachedPollerDb.client;
+}
+
 /**
  * Immediately processes a newly queued assignment on save so fivenines-ops claims
  * and sends its own write-backs right away without waiting for the 15s tick.
@@ -527,7 +552,7 @@ export async function runPollerForAssignmentId(assignmentId: number): Promise<vo
   if (!sbUrl || !sbKey || !taiKey || isTaiAuthHalted(taiKey)) return;
 
   try {
-    const db = createClient(sbUrl, sbKey, { auth: { persistSession: false } });
+    const db = getPollerSupabaseClient(sbUrl, sbKey);
     const { data: row } = await db
       .from("tai_carrier_assignments")
       .select("*")

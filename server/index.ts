@@ -6,7 +6,8 @@ import { assertProductionAuthConfig, isAuthEnforced, isProductionEnv, registerAu
 import { registerApiRoutes } from "./routes";
 import { registerPfdGateway } from "./pfd-gateway";
 import { store } from "./store";
-import { startTaiWritebackPollerIfEnabled } from "./tai-writeback-poller";
+import { closeAllSseClients } from "./events";
+import { startTaiWritebackPollerIfEnabled, stopTaiWritebackPoller } from "./tai-writeback-poller";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -26,7 +27,8 @@ async function startServer() {
   // Allow Chrome Gmail side-panel extension to talk to /api and /gmail-panel with credentials
   app.use((req, res, next) => {
     const origin = req.headers.origin || "";
-    if (origin.startsWith("chrome-extension://") || origin.startsWith("https://mail.google.com")) {
+    if (origin.startsWith("chrome-extension://") || origin === "https://mail.google.com") {
+      res.vary("Origin");
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Credentials", "true");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
@@ -46,6 +48,9 @@ async function startServer() {
   registerApiRoutes(app);
   // /api/pfd/* → Primary Freight Dashboard staff APIs (see server/pfd-gateway.ts)
   registerPfdGateway(app);
+  app.all("/api/{*splat}", (_req, res) => {
+    res.status(404).json({ ok: false, message: "API endpoint not found." });
+  });
 
   // Hydrate Supabase & Realtime in background on startup, and start poller if enabled
   store.initSupabaseSyncAndRealtime().catch(() => {});
@@ -68,14 +73,62 @@ async function startServer() {
     });
   }
 
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; message?: string } | undefined,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const status = err?.status === 400 || err?.statusCode === 400 ? 400 : 500;
+      if (status === 400) {
+        res.status(400).json({ ok: false, message: "Invalid request payload." });
+        return;
+      }
+      console.error("[server] Unhandled request error:", err);
+      res.status(500).json({
+        ok: false,
+        message: isProd ? "Internal server error." : err?.message || "Internal server error.",
+      });
+    },
+  );
+
   const port = Number(process.env.PORT) || 5090;
   const host = isProd ? "0.0.0.0" : "127.0.0.1";
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     console.log(
       `[FiveNines Ops v2] Listening on http://${host}:${port} ` +
         `(auth: ${isProductionEnv() ? "production, enforced" : isAuthEnforced() ? "enforced" : "local dev preview"})`,
     );
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[FiveNines Ops v2] Received ${signal}, shutting down gracefully...`);
+    stopTaiWritebackPoller();
+    closeAllSseClients();
+    const forceTimer = setTimeout(() => {
+      console.error("[FiveNines Ops v2] Forced shutdown after 10s timeout.");
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+    server.close((err) => {
+      clearTimeout(forceTimer);
+      if (err) {
+        console.error("[FiveNines Ops v2] Error closing HTTP server:", err);
+        process.exit(1);
+      }
+      process.exit(0);
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 
 startServer().catch((err) => {

@@ -1772,13 +1772,10 @@ export async function pushShipmentReferences(
   const nextPo = params.po ?? params.customerPO;
   const nextBol = params.bol ?? params.bolNumber ?? params.shipperReference;
   const nextPro = params.pro ?? params.carrierProNumber;
-  if (nextPo !== undefined) s.po = String(nextPo).trim();
-  if (nextBol !== undefined) s.bol = String(nextBol).trim();
-  if (nextPro !== undefined) s.pro = String(nextPro).trim();
-  if (params.containerNumber !== undefined) {
-    const cn = String(params.containerNumber).trim();
-    if (cn) s.containerNumber = cn;
-  }
+  const nextPoVal = nextPo !== undefined ? String(nextPo).trim() : s.po;
+  const nextBolVal = nextBol !== undefined ? String(nextBol).trim() : s.bol;
+  const nextProVal = nextPro !== undefined ? String(nextPro).trim() : s.pro;
+  const nextContainerVal = params.containerNumber !== undefined ? String(params.containerNumber).trim() : "";
 
   const refItems: Array<{ referenceType: string; value: string }> = [];
   if (Array.isArray(params.references) && params.references.length > 0) {
@@ -1788,9 +1785,9 @@ export async function pushShipmentReferences(
       }
     }
   } else {
-    if (s.po) refItems.push({ referenceType: "Customer PO Number", value: s.po });
-    if (s.bol) refItems.push({ referenceType: "Shipper Reference Number", value: s.bol });
-    if (s.pro) refItems.push({ referenceType: "Linehaul Carrier Pro Number", value: s.pro });
+    if (nextPoVal) refItems.push({ referenceType: "Customer PO Number", value: nextPoVal });
+    if (nextBolVal) refItems.push({ referenceType: "Shipper Reference Number", value: nextBolVal });
+    if (nextProVal) refItems.push({ referenceType: "Linehaul Carrier Pro Number", value: nextProVal });
     if (params.pickupNumber && String(params.pickupNumber).trim()) {
       refItems.push({ referenceType: "Linehaul Pickup Number", value: String(params.pickupNumber).trim() });
     }
@@ -1807,7 +1804,18 @@ export async function pushShipmentReferences(
   const auditSb = sb as unknown as SupabaseInsertLike | null;
 
   let taiSynced = false;
-  if (liveAllowed && writebackEnabled && isNumericTaiShipmentId(s.id) && refItems.length > 0 && !isTaiAuthHalted(cred)) {
+  const shouldSyncLive = liveAllowed && writebackEnabled && isNumericTaiShipmentId(s.id) && refItems.length > 0;
+  if (shouldSyncLive) {
+    if (isTaiAuthHalted(cred)) {
+      return {
+        ok: false,
+        status: 503,
+        shipment: s,
+        references: refItems,
+        taiSynced: false,
+        message: `References were not sent to TAI for #${s.id}: TAI authentication is halted.`,
+      };
+    }
     const endpoint = `${TAI_REFERENCE_NUMBERS_PATH}?shipmentId=${encodeURIComponent(s.id)}`;
     const reqHeaders = {
       "x-api-key": cred,
@@ -1844,6 +1852,16 @@ export async function pushShipmentReferences(
         liveInsert: options.liveInsertAudit ?? Boolean(liveAllowed && auditSb),
         redactValues: [cred],
       });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          status: 502,
+          shipment: s,
+          references: refItems,
+          taiSynced: false,
+          message: `PUT /ShipmentReferenceNumbers returned HTTP ${resp.status} for #${s.id}`,
+        };
+      }
     } catch (err) {
       const errMsg = `PUT /ShipmentReferenceNumbers failed without response: ${err instanceof Error ? err.message : String(err)}`;
       void recordTaiPush({
@@ -1863,8 +1881,21 @@ export async function pushShipmentReferences(
         liveInsert: options.liveInsertAudit ?? Boolean(liveAllowed && auditSb),
         redactValues: [cred],
       });
+      return {
+        ok: false,
+        status: 502,
+        shipment: s,
+        references: refItems,
+        taiSynced: false,
+        message: errMsg,
+      };
     }
   }
+
+  s.po = nextPoVal;
+  s.bol = nextBolVal;
+  s.pro = nextProVal;
+  if (nextContainerVal) s.containerNumber = nextContainerVal;
 
   s.writebackState = taiSynced
     ? `✓ References synced live to TAI (PO: ${s.po || "—"} · BOL: ${s.bol || "—"} · PRO: ${s.pro || "—"})`
@@ -2314,7 +2345,7 @@ export async function enqueueCarrierWriteback(params: {
   shipment.rateconStatus = "Sent";
   shipment.writebackState = `✓ Sandbox Verified: Queued tai_carrier_assignments → Poller PUT CarrierCharges (Master #${carrier?.taiMasterId || "—"} · $${buyNum.toLocaleString()} Buy)`;
 
-  store.webhookLogs.unshift({
+  store.pushWebhookLog({
     id: `wb-${Date.now()}`,
     timestamp: new Date().toISOString(),
     type: "CarrierWriteBackPoller",
@@ -2331,6 +2362,13 @@ export async function enqueueCarrierWriteback(params: {
   };
 }
 
+function secretsEqual(candidate: string, expected: string): boolean {
+  if (!candidate) return false;
+  const a = crypto.createHash("sha256").update(candidate).digest();
+  const b = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function verifyWebhookSecretIfConfigured(
   headers: Record<string, string | string[] | undefined>,
   querySecret?: unknown,
@@ -2340,7 +2378,10 @@ export function verifyWebhookSecretIfConfigured(
   const headerVal = String(headers["x-tai-webhook-secret"] || headers["x-webhook-secret"] || "").trim();
   const authVal = String(headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
   const qVal = typeof querySecret === "string" ? querySecret.trim() : "";
-  return headerVal === expected || authVal === expected || qVal === expected;
+  const headerOk = secretsEqual(headerVal, expected);
+  const authOk = secretsEqual(authVal, expected);
+  const queryOk = secretsEqual(qVal, expected);
+  return headerOk || authOk || queryOk;
 }
 
 function teeWebhookIfConfigured(
@@ -2385,6 +2426,9 @@ export function handleTaiShipmentWebhook(
     : undefined;
 
   if (!target) {
+    if (isHiddenCustomer(payload.customer?.name)) {
+      return { ok: true, status: 200, skipped: true, message: "Ignored hidden customer webhook" };
+    }
     const pick = payload.stops?.[0];
     const drop = payload.stops?.[payload.stops.length - 1];
     target = {
@@ -2458,7 +2502,7 @@ export function handleTaiShipmentWebhook(
     target.writebackState = `✓ Inbound TAI ShipmentDetailUpdateUrl synced (${target.rawStatus})`;
   }
 
-  store.webhookLogs.unshift({
+  store.pushWebhookLog({
     id: `wh-${Date.now()}`,
     timestamp: new Date().toISOString(),
     type: "ShipmentDetailUpdateUrl",
@@ -2614,7 +2658,7 @@ export function handleTaiInvoiceWebhook(
       }
     }
   }
-  store.webhookLogs.unshift({
+  store.pushWebhookLog({
     id: `wh-inv-${Date.now()}`,
     timestamp: nowIso,
     type: "InvoiceCreateWithShipmentUrl",
@@ -3007,6 +3051,7 @@ export async function updateShipmentFull(
     sell: s.sell,
     buy: s.buy,
     carrier: s.carrier,
+    mc: s.mc,
     po: s.po,
     bol: s.bol,
     pro: s.pro,
@@ -3026,34 +3071,45 @@ export async function updateShipmentFull(
     return { ok: false, status: 400, message: "Clear the customer sell rate in TAI." };
   }
 
+  const requestedBuy = patch.buy ?? patch.buyRate;
+  let nextBuy = prev.buy;
+  if (requestedBuy !== undefined && requestedBuy !== "") {
+    const parsedBuy = Number(requestedBuy);
+    if (
+      (typeof requestedBuy !== "number" && typeof requestedBuy !== "string") ||
+      String(requestedBuy).trim() === "" ||
+      !Number.isFinite(parsedBuy) ||
+      parsedBuy < 0
+    ) {
+      return { ok: false, status: 400, message: "Enter a valid carrier buy rate." };
+    }
+    nextBuy = parsedBuy;
+  }
+
   const nextCustomer = patch.customer ?? patch.customerName;
   if (nextCustomer !== undefined && String(nextCustomer).trim()) {
     s.customer = String(nextCustomer).trim();
   }
 
-  const nextCarrier = patch.carrier ?? patch.carrierName;
-  if (nextCarrier !== undefined) {
-    s.carrier = String(nextCarrier).trim();
+  const rawNextCarrier = patch.carrier ?? patch.carrierName;
+  const nextCarrierName = rawNextCarrier !== undefined ? String(rawNextCarrier).trim() : prev.carrier;
+  let nextMc = prev.mc;
+  if (rawNextCarrier !== undefined) {
     const matchedCarr = store.carriers.find(
-      (c) => normalizeCompanyIdentity(c.name) === normalizeCompanyIdentity(s.carrier),
+      (c) => normalizeCompanyIdentity(c.name) === normalizeCompanyIdentity(nextCarrierName),
     );
-    if (patch.mc !== undefined) s.mc = String(patch.mc).trim();
-    else if (matchedCarr?.mc) s.mc = matchedCarr.mc;
+    if (patch.mc !== undefined) nextMc = String(patch.mc).trim();
+    else if (matchedCarr?.mc) nextMc = matchedCarr.mc;
   } else if (patch.mc !== undefined) {
-    s.mc = String(patch.mc).trim();
+    nextMc = String(patch.mc).trim();
   }
 
-  const nextBuy = patch.buy ?? patch.buyRate;
-  if (nextBuy !== undefined && nextBuy !== "") {
-    s.buy = Math.max(0, Number(nextBuy) || 0);
-  }
-
-  const nextPo = patch.po ?? patch.customerPO;
-  if (nextPo !== undefined) s.po = String(nextPo).trim();
-  const nextBol = patch.bol ?? patch.bolNumber ?? patch.shipperReference;
-  if (nextBol !== undefined) s.bol = String(nextBol).trim();
-  const nextPro = patch.pro ?? patch.carrierProNumber;
-  if (nextPro !== undefined) s.pro = String(nextPro).trim();
+  const rawNextPo = patch.po ?? patch.customerPO;
+  const nextPoVal = rawNextPo !== undefined ? String(rawNextPo).trim() : prev.po;
+  const rawNextBol = patch.bol ?? patch.bolNumber ?? patch.shipperReference;
+  const nextBolVal = rawNextBol !== undefined ? String(rawNextBol).trim() : prev.bol;
+  const rawNextPro = patch.pro ?? patch.carrierProNumber;
+  const nextProVal = rawNextPro !== undefined ? String(rawNextPro).trim() : prev.pro;
 
   const nextEquip = patch.equip ?? patch.equipmentType;
   if (nextEquip !== undefined && String(nextEquip).trim()) {
@@ -3127,8 +3183,8 @@ export async function updateShipmentFull(
 
   const sb = options.supabaseClient !== undefined ? options.supabaseClient : store.getSupabase();
   const carrierOrBuyChanged =
-    (s.carrier !== prev.carrier || s.buy !== prev.buy) && (Boolean(s.carrier) || s.buy > 0);
-  const refsChanged = s.po !== prev.po || s.bol !== prev.bol || s.pro !== prev.pro;
+    (nextCarrierName !== prev.carrier || nextBuy !== prev.buy) && (Boolean(nextCarrierName) || nextBuy > 0);
+  const refsChanged = nextPoVal !== prev.po || nextBolVal !== prev.bol || nextProVal !== prev.pro;
   const trackingChanged =
     statusChanged ||
     (s.shipDateIso || "") !== prev.shipDateIso ||
@@ -3240,16 +3296,16 @@ export async function updateShipmentFull(
     if (carrierOrBuyChanged && writebackEnabled && !isTaiAuthHalted(cred)) {
       taiWriteback.attempted = true;
       const matchedCarrier = store.carriers.find(
-        (c) => normalizeCompanyIdentity(c.name) === normalizeCompanyIdentity(s.carrier),
+        (c) => normalizeCompanyIdentity(c.name) === normalizeCompanyIdentity(nextCarrierName),
       );
       const explicitMaster = parsePositiveInt(patch.carrierMasterId ?? matchedCarrier?.taiMasterId);
 
       if (options.fetchImpl || (!sb && explicitMaster)) {
-        if (explicitMaster && s.buy > 0) {
+        if (explicitMaster && nextBuy > 0) {
           const buyPayload = {
             referenceNumbers: [{ referenceType: "Shipment Id", value: String(s.id) }],
             transitType: "Linehaul",
-            charges: [{ chargeType: "Linehaul", price: s.buy, calculationType: "Flat" }],
+            charges: [{ chargeType: "Linehaul", price: nextBuy, calculationType: "Flat" }],
             carrierMasterId: explicitMaster,
           };
           try {
@@ -3267,7 +3323,7 @@ export async function updateShipmentFull(
               ok: resp.ok,
               status: resp.status,
               message: resp.ok
-                ? `Pushed ${s.carrier} ($${s.buy.toLocaleString()} buy, Master #${explicitMaster}) to TAI`
+                ? `Pushed ${nextCarrierName} ($${nextBuy.toLocaleString()} buy, Master #${explicitMaster}) to TAI`
                 : `TAI CarrierCharges HTTP ${resp.status}`,
             };
             void recordTaiPush({
@@ -3295,14 +3351,14 @@ export async function updateShipmentFull(
           taiWriteback.carrierCharges = {
             ok: false,
             status: 409,
-            message: `Carrier master ID unavailable or zero buy rate for "${s.carrier}"`,
+            message: `Carrier master ID unavailable or zero buy rate for "${nextCarrierName}"`,
           };
         }
-      } else if (s.carrier) {
+      } else if (nextCarrierName) {
         const queued = await enqueueCarrierWriteback({
           shipmentId: s.id,
-          carrierName: s.carrier,
-          buyRate: s.buy,
+          carrierName: nextCarrierName,
+          buyRate: nextBuy,
           requestedBy: options.actor || "fivenines-ops",
         });
         taiWriteback.carrierCharges = {
@@ -3318,7 +3374,7 @@ export async function updateShipmentFull(
       taiWriteback.attempted = true;
       const refRes = await pushShipmentReferences(
         s.id,
-        { po: s.po, bol: s.bol, pro: s.pro },
+        { po: nextPoVal, bol: nextBolVal, pro: nextProVal },
         { ...options, liveAllowed, writebackEnabled, fetchImpl: doFetch, baseUrl: taiBase, credential: cred },
       );
       taiWriteback.references = {
@@ -3404,9 +3460,23 @@ export async function updateShipmentFull(
     }
   }
 
-  if (sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok)) {
+  const sellApplied = sellChanged && (!pushToTai || Boolean(taiWriteback.sellCharges?.ok));
+  if (sellApplied) {
     s.sell = nextSell;
     if (s.sell >= s.buy) delete s.mismatchNote;
+  }
+  const carrierOrBuyApplied = !pushToTai || taiWriteback.carrierCharges?.ok !== false;
+  if (carrierOrBuyApplied) {
+    s.carrier = nextCarrierName;
+    s.mc = nextMc;
+    s.buy = nextBuy;
+    if (s.sell >= s.buy) delete s.mismatchNote;
+  }
+  const refsApplied = !pushToTai || taiWriteback.references?.ok !== false;
+  if (refsChanged && refsApplied && !taiWriteback.references) {
+    s.po = nextPoVal;
+    s.bol = nextBolVal;
+    s.pro = nextProVal;
   }
   if (statusChanged && (!pushToTai || taiWriteback.tracking?.ok)) {
     s.rawStatus = nextStatus;
@@ -3421,15 +3491,10 @@ export async function updateShipmentFull(
       ...(statusChanged && (!pushToTai || taiWriteback.tracking?.ok)
         ? { status: s.rawStatus, tai_raw_status: s.taiRawStatus || s.rawStatus }
         : {}),
-      carrier_name: s.carrier,
-      buy: s.buy,
-      ...(sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok) ? { sell: s.sell } : {}),
-      ...(carrierOrBuyChanged || (sellChanged && (!pushToTai || taiWriteback.sellCharges?.ok))
-        ? { margin: s.sell - s.buy }
-        : {}),
-      customer_po: s.po,
-      shipper_reference: s.bol,
-      carrier_pro_number: s.pro,
+      ...(carrierOrBuyApplied ? { carrier_name: s.carrier, buy: s.buy } : {}),
+      ...(sellApplied ? { sell: s.sell } : {}),
+      ...((carrierOrBuyChanged && carrierOrBuyApplied) || sellApplied ? { margin: s.sell - s.buy } : {}),
+      ...(refsApplied ? { customer_po: s.po, shipper_reference: s.bol, carrier_pro_number: s.pro } : {}),
       equipment_type: s.equip,
       ratecon_status: s.rateconStatus,
       updated_at: new Date().toISOString(),
@@ -3461,7 +3526,12 @@ export async function updateShipmentFull(
   s.writebackState =
     wbNotes.length > 0 ? wbNotes.join(" · ") : `Updated #${s.id} (${s.rawStatus} · ${s.carrier || "Uncovered"})`;
 
-  const failed = [taiWriteback.sellCharges, taiWriteback.tracking].some((result) => result?.ok === false);
+  const failed = [
+    taiWriteback.sellCharges,
+    taiWriteback.carrierCharges,
+    taiWriteback.references,
+    taiWriteback.tracking,
+  ].some((result) => result?.ok === false);
   broadcastOpsEvent("shipment_updated", { shipmentId: s.id });
   return {
     ok: !failed,
@@ -3734,6 +3804,8 @@ export async function answerGroundedOpsQuestion(
       const { data } = await sb
         .from("shipments")
         .select("shipment_id,carrier_name,buy,sell,equipment_type,ship_date,status")
+        .not("customer_name", "ilike", "%quality sausage%")
+        .not("customer_name", "ilike", "%qualitysausage%")
         .eq("from_state", lane.origState)
         .eq("to_state", lane.destState)
         .neq("carrier_name", "")
@@ -3936,7 +4008,9 @@ export async function answerGroundedOpsQuestion(
           const { data: cLoads, count } = await sb
             .from("shipments")
             .select("shipment_id,buy,from_state,to_state,ship_date", { count: "exact" })
-            .ilike("carrier_name", c.name)
+            .not("customer_name", "ilike", "%quality sausage%")
+            .not("customer_name", "ilike", "%qualitysausage%")
+            .ilike("carrier_name", c.name.replace(/[,%()'"\\*_]/g, ""))
             .not("status", "ilike", "Cancel%")
             .limit(50);
           haulCount = count ?? (cLoads?.length || 0);
@@ -3971,7 +4045,9 @@ export async function answerGroundedOpsQuestion(
         const { count } = await sb
           .from("shipments")
           .select("id", { count: "exact", head: true })
-          .ilike("carrier_name", `%${candidatePhrase.replace(/[,%()'"\\]/g, "")}%`);
+          .not("customer_name", "ilike", "%quality sausage%")
+          .not("customer_name", "ilike", "%qualitysausage%")
+          .ilike("carrier_name", `%${candidatePhrase.replace(/[,%()'"\\*_]/g, "")}%`);
         shipmentCarrierHits = count ?? 0;
       }
       if (shipmentCarrierHits > 0) {

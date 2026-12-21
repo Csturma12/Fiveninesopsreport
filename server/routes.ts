@@ -11,7 +11,7 @@ import type { LoadEntry } from "../shared/load-entry";
 import type { OpsShipment } from "../shared/tai-webhook-schema";
 import { stateForZip } from "../shared/us-zip-ranges";
 import { addSseClient, broadcastOpsEvent } from "./events";
-import { getStaffGmailAccessToken } from "./auth";
+import { getStaffGmailAccessToken, resolveSessionSecret } from "./auth";
 import { searchFacilityAndMapsCandidates } from "./facility-search";
 import { isPfdGatewayConfigured } from "./pfd-gateway";
 import { store, type IngestEmailInput } from "./store";
@@ -131,7 +131,7 @@ function escapeHtml(raw: unknown): string {
 }
 
 function generateCsrfToken(email: string | undefined, env: NodeJS.ProcessEnv): string {
-  const secret = env.SESSION_SECRET?.trim() || "fivenines-panel-csrf-v2";
+  const secret = resolveSessionSecret(env);
   const subject = String(email || "anonymous").trim().toLowerCase();
   return crypto.createHmac("sha256", secret).update(`csrf:${subject}`).digest("hex").slice(0, 32);
 }
@@ -637,7 +637,7 @@ function extractReadableTextFromAttachment(bytes: Buffer, mimeType: string, file
       const streamBytes = Buffer.from(match[1], "latin1");
       if (streamBytes.length === 0 || streamBytes.length > 2 * 1024 * 1024) continue;
       try {
-        const inflated = zlib.inflateSync(streamBytes).toString("latin1");
+        const inflated = zlib.inflateSync(streamBytes, { maxOutputLength: 4 * 1024 * 1024 }).toString("latin1");
         collectTjStrings(inflated);
       } catch {
         // not a zlib-compressed text stream
@@ -1105,22 +1105,49 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       };
     }
 
+    let recordedNote = existing?.operationalNote || newNoteLine;
     const sb = !store.isSafeSandbox ? store.getSupabase() : null;
     if (sb) {
       try {
-        const updatePayload: Record<string, unknown> = {
-          notes: existing?.operationalNote || newNoteLine,
-        };
-        if (location) updatePayload.current_location = location;
-        await sb.from("shipments").update(updatePayload).eq("shipment_id", sid);
-      } catch {
-        // non-fatal Supabase mirror update
+        if (existing) {
+          const updatePayload: Record<string, unknown> = {
+            notes: existing.operationalNote || newNoteLine,
+          };
+          if (location) updatePayload.current_location = location;
+          const { error: updateErr } = await sb.from("shipments").update(updatePayload).eq("shipment_id", sid);
+          if (updateErr) {
+            console.warn(`[agent/activity] Failed to update shipment ${sid}:`, updateErr.message);
+          }
+        } else {
+          const { data: currentRow, error: readErr } = await sb
+            .from("shipments")
+            .select("notes")
+            .eq("shipment_id", sid)
+            .maybeSingle();
+          if (readErr) {
+            console.warn(`[agent/activity] Failed to read existing notes for shipment ${sid}:`, readErr.message);
+          } else if (currentRow) {
+            const currentNotes = String((currentRow as { notes?: unknown }).notes || "").trim();
+            recordedNote = currentNotes ? `${currentNotes}\n${newNoteLine}` : newNoteLine;
+            const updatePayload: Record<string, unknown> = { notes: recordedNote };
+            if (location) updatePayload.current_location = location;
+            const { error: updateErr } = await sb.from("shipments").update(updatePayload).eq("shipment_id", sid);
+            if (updateErr) {
+              console.warn(`[agent/activity] Failed to append note for shipment ${sid}:`, updateErr.message);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn(
+          `[agent/activity] Supabase mirror update error for shipment ${sid}:`,
+          err instanceof Error ? err.message : String(err),
+        );
       }
     }
 
     broadcastOpsEvent("shipment_updated", {
       shipmentId: sid,
-      operationalNote: existing?.operationalNote || newNoteLine,
+      operationalNote: recordedNote,
       lastAgentAction: existing?.lastAgentAction,
     });
 
@@ -1261,10 +1288,20 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
 
     const sb = store.getSupabase();
     if (!store.isSafeSandbox && sb && s.operationalNote) {
-      await sb
-        .from("shipments")
-        .update({ notes: s.operationalNote, updated_at: new Date().toISOString() })
-        .eq("shipment_id", s.id);
+      try {
+        const { error: noteErr } = await sb
+          .from("shipments")
+          .update({ notes: s.operationalNote, updated_at: new Date().toISOString() })
+          .eq("shipment_id", s.id);
+        if (noteErr) {
+          console.warn(`[loads/${s.id}/note] Supabase note update failed:`, noteErr.message);
+        }
+      } catch (err) {
+        console.warn(
+          `[loads/${s.id}/note] Supabase note update error:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
     }
 
     broadcastOpsEvent("shipment_updated", { shipmentId: s.id });
@@ -1332,7 +1369,8 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
 
   app.post("/api/inbox/ingest", (req: Request, res: Response) => {
     const origin = req.headers.origin || "";
-    if (origin.startsWith("chrome-extension://") || origin.startsWith("https://mail.google.com")) {
+    res.vary("Origin");
+    if (origin.startsWith("chrome-extension://") || origin === "https://mail.google.com") {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Credentials", "true");
     }
@@ -1567,8 +1605,8 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     const extractedPo = poMatch ? poMatch[1].trim() : null;
 
     const extractedAmounts = Array.from(
-      combined.matchAll(/\$\s?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,5})(?:\.\d{2})?/g),
-      (m) => Number(m[1].replace(/,/g, "")),
+      combined.matchAll(/\$\s?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{3,5})(\.\d{2})?/g),
+      (m) => Number(m[1].replace(/,/g, "") + (m[2] || "")),
     ).filter((n) => Number.isFinite(n) && n >= 100 && n <= 50_000);
 
     const matchedShipments = store.shipments.filter((s) => {
@@ -1877,7 +1915,11 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       } else {
         added++;
         if (process.env.CRM_WEBHOOK_SECRET?.trim()) {
-          pushLeadWebhook(result.lead).catch(() => {});
+          pushLeadWebhook(result.lead)
+            .then((r) => {
+              if (r.pushedRemote) broadcastOpsEvent("crm_updated", { id: result.lead.id });
+            })
+            .catch(() => {});
         }
       }
     }
@@ -1914,7 +1956,14 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   });
 
   app.patch("/api/crm/leads/:id", (req: Request, res: Response) => {
-    const updated = store.updateCrmLead(String(req.params.id), req.body || {});
+    const rawBody = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const {
+      pushedToVercelCrm: _omitPushed,
+      id: _omitId,
+      capturedAt: _omitCapturedAt,
+      ...safePatch
+    } = rawBody;
+    const updated = store.updateCrmLead(String(req.params.id), safePatch);
     if (!updated) {
       res.status(404).json({ ok: false, message: "Lead not found" });
       return;
@@ -2025,7 +2074,6 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     }
 
     const poOverride = String(bodyObj.po ?? bodyObj.customerPO ?? item.extractedFields?.customerPO ?? item.extractedPo ?? "").trim();
-    const buyOverride = Number(bodyObj.buyRate ?? item.extractedFields?.buyRate ?? 0) || 0;
     const noteOverride = String(
       bodyObj.operationalNote ?? bodyObj.note ?? item.operationalNote ?? item.extractedFields?.notes ?? "",
     ).trim();
@@ -2039,13 +2087,19 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
         res.status(400).json({ ok: false, message: "Enter a valid customer sell rate." });
         return;
       }
+      if (reviewedBuy !== undefined &&
+        ((typeof reviewedBuy !== "number" && typeof reviewedBuy !== "string") ||
+          String(reviewedBuy).trim() === "" || !Number.isFinite(Number(reviewedBuy)) || Number(reviewedBuy) < 0)) {
+        res.status(400).json({ ok: false, message: "Enter a valid carrier buy rate." });
+        return;
+      }
       const actor = req.staffUser?.email ? `fivenines-ops:${req.staffUser.email}` : "fivenines-ops";
       const updated = await updateShipmentFull(
         item.loadId,
         {
           ...(poOverride ? { po: poOverride } : {}),
           ...(reviewedSell !== undefined ? { sell: Number(reviewedSell) } : {}),
-          ...(reviewedBuy !== undefined && buyOverride > 0 ? { buy: buyOverride } : {}),
+          ...(reviewedBuy !== undefined && Number(reviewedBuy) > 0 ? { buy: Number(reviewedBuy) } : {}),
           ...(noteOverride ? { operationalNote: noteOverride } : {}),
         },
         {
@@ -2072,11 +2126,22 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
     if (item.diffType === "missing_po" || (poOverride && (!s || !s.po))) {
       const poVal = poOverride || item.extractedPo || "";
       if (s && poVal) {
-        await pushShipmentReferences(
+        const refRes = await pushShipmentReferences(
           s.id,
           { po: poVal },
           { ...options.helperOptions, actor: req.staffUser?.email || "ops-desk" },
         );
+        if (!refRes.ok) {
+          res.status(refRes.status).json({
+            ok: false,
+            action: "po_update_failed",
+            shipment: refRes.shipment ?? s,
+            taiSynced: false,
+            email: item,
+            message: refRes.message,
+          });
+          return;
+        }
       }
       item.applied = true;
       broadcastOpsEvent("inbox_updated", { appliedId: item.id });
@@ -2157,6 +2222,10 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   });
 
   app.post("/api/webhooks/tai/simulate", (req: Request, res: Response) => {
+    if (store.shipments.length === 0) {
+      res.status(404).json({ ok: false, message: "No shipments available to simulate webhook." });
+      return;
+    }
     const kind = String(req.body?.kind || "gps");
     if (kind === "invoice") {
       const target = store.shipments[0];

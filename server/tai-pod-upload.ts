@@ -151,7 +151,10 @@ export async function readTaiShipmentAttachments(
         signal: AbortSignal.timeout(30_000),
       },
     );
-    if (!response.ok) return { ok: false, httpStatus: response.status };
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, httpStatus: response.status };
+    }
     const body: unknown = await response.json();
     if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, httpStatus: response.status };
     const attachments = (body as { attachments?: unknown }).attachments;
@@ -230,6 +233,7 @@ export async function uploadPodToTai(
     return failure("needs_review", "TAI's upload outcome is unknown (no response). Check the shipment in TAI before trying again.");
   }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     if (response.status >= 500 || [408, 409, 429].includes(response.status)) {
       return failure(
         "needs_review",
