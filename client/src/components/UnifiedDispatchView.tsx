@@ -237,29 +237,40 @@ function rateconBadgeConfig(status: string): { text: string; style: React.CSSPro
   };
 }
 
+function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function buildFallbackRateConDoc(s: LiveOpsShipment): { summaryText: string; printableHtml: string } {
+  const lane = formatLaneUpper(s.origin, s.dest, s.stops);
+  const buyFormatted = (Number(s.buy) || 0).toLocaleString();
   const summaryText = [
     `PRIMARY FREIGHT / FIVE NINES — CARRIER RATE CONFIRMATION`,
     `Load #: ${s.id} | Customer PO: ${s.po || "TBD"} | BOL: ${s.bol || "TBD"}`,
     `Carrier: ${s.carrier || "TBD"} ${s.mc ? `(MC ${s.mc})` : ""}`,
     `Equipment: ${s.equip || "FTL"} | Ship Date: ${s.shipDate || "TBD"}`,
-    `Lane: ${formatLaneUpper(s.origin, s.dest, s.stops)}`,
-    `Carrier Linehaul Pay: $${(Number(s.buy) || 0).toLocaleString()}`,
+    `Lane: ${lane}`,
+    `Carrier Linehaul Pay: $${buyFormatted}`,
     s.operationalNote
       ? `Instructions: ${s.operationalNote}`
       : `Instructions: MacroPoint tracking & clean signed POD required within 24 hrs of delivery.`,
   ].join("\n");
 
-  const printableHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>RateCon #${s.id}</title>
+  const printableHtml = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>RateCon #${escapeHtml(s.id)}</title>
   <style>body{font-family:system-ui,-apple-system,sans-serif;padding:28px;color:#12345a;font-size:13px}
   .bar{height:4px;background:linear-gradient(90deg,#12345a 0%,#1768b2 48%,#21b975 82%,#66d9a2 100%);margin-bottom:16px}
   .box{border:1px solid #dce5ee;padding:12px;border-radius:8px;margin-top:12px;background:#f7f9fc}</style></head>
-  <body><div class="bar"></div><h2>Carrier Rate Confirmation · Load #${s.id}</h2>
-  <div>Customer PO: <strong>${s.po || "—"}</strong> · BOL: <strong>${s.bol || "—"}</strong> · Ship Date: <strong>${s.shipDate || "TBD"}</strong></div>
-  <div class="box"><strong>Carrier:</strong> ${s.carrier || "Unassigned"} ${s.mc ? `(MC ${s.mc})` : ""}<br/>
-  <strong>Lane:</strong> ${formatLaneUpper(s.origin, s.dest, s.stops)}<br/>
-  <strong>Equipment:</strong> ${s.equip || "FTL"} &nbsp;|&nbsp; <strong>All-In Carrier Pay:</strong> $${(Number(s.buy) || 0).toLocaleString()}</div>
-  <div class="box"><strong>Instructions:</strong> ${s.operationalNote || "Driver must accept MacroPoint tracking and submit signed POD upon delivery."}</div>
+  <body><div class="bar"></div><h2>Carrier Rate Confirmation · Load #${escapeHtml(s.id)}</h2>
+  <div>Customer PO: <strong>${escapeHtml(s.po || "—")}</strong> · BOL: <strong>${escapeHtml(s.bol || "—")}</strong> · Ship Date: <strong>${escapeHtml(s.shipDate || "TBD")}</strong></div>
+  <div class="box"><strong>Carrier:</strong> ${escapeHtml(s.carrier || "Unassigned")} ${s.mc ? `(MC ${escapeHtml(s.mc)})` : ""}<br/>
+  <strong>Lane:</strong> ${escapeHtml(lane)}<br/>
+  <strong>Equipment:</strong> ${escapeHtml(s.equip || "FTL")} &nbsp;|&nbsp; <strong>All-In Carrier Pay:</strong> $${escapeHtml(buyFormatted)}</div>
+  <div class="box"><strong>Instructions:</strong> ${escapeHtml(s.operationalNote || "Driver must accept MacroPoint tracking and submit signed POD upon delivery.")}</div>
   <script>window.onload=()=>setTimeout(()=>window.print(),250);</script></body></html>`;
 
   return { summaryText, printableHtml };
@@ -329,12 +340,39 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   const [rateconLoad, setRateconLoad] = useState<LiveOpsShipment | null>(null);
   const [rateconDoc, setRateconDoc] = useState<{ summaryText: string; printableHtml: string } | null>(null);
   const [rateconLoading, setRateconLoading] = useState<boolean>(false);
+  const [rateconSaving, setRateconSaving] = useState<boolean>(false);
+  const rateconReqSeqRef = useRef(0);
 
   const [editingLoad, setEditingLoad] = useState<LiveOpsShipment | null>(null);
   const [editDraft, setEditDraft] = useState<EditModalDraft | null>(null);
   const [editSaving, setEditSaving] = useState<boolean>(false);
 
   const [confirmDeleteLoad, setConfirmDeleteLoad] = useState<LiveOpsShipment | null>(null);
+
+  const closeRateConModal = useCallback(() => {
+    if (rateconSaving) return;
+    rateconReqSeqRef.current += 1;
+    setRateconLoading(false);
+    setRateconLoad(null);
+  }, [rateconSaving]);
+
+  useEffect(() => {
+    if (!matchCarrierLoad && !rateconLoad && !editingLoad && !confirmDeleteLoad) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (confirmDeleteLoad) {
+        setConfirmDeleteLoad(null);
+      } else if (editingLoad) {
+        if (!editSaving) setEditingLoad(null);
+      } else if (rateconLoad) {
+        closeRateConModal();
+      } else if (matchCarrierLoad && !matchSaving) {
+        setMatchCarrierLoad(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [matchCarrierLoad, matchSaving, rateconLoad, editingLoad, editSaving, confirmDeleteLoad, closeRateConModal]);
 
   const effectiveSearch = (localSearch || searchQuery).trim();
 
@@ -367,8 +405,8 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
           limit: 30,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; message?: string; synced?: number };
-      notify(data.message || "Synced live invoices from TAI Accounting API.", data.ok ? "ok" : "error");
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; synced?: number };
+      notify(data.message || "Synced live invoices from TAI Accounting API.", res.ok && data.ok ? "ok" : "error");
       await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
     } catch {
       notify("Failed to sync TAI invoices.", "error");
@@ -379,12 +417,12 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
 
   const handleSyncSingleInvoice = async (shipmentId: string) => {
     try {
-      const res = await fetch(`/api/loads/${shipmentId}/sync-invoice`, {
+      const res = await fetch(`/api/loads/${encodeURIComponent(shipmentId)}/sync-invoice`, {
         method: "POST",
         credentials: "include",
       });
-      const data = await res.json();
-      notify(data.message || `Synced invoice for #${shipmentId}`, data.ok ? "ok" : "error");
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+      notify(data.message || `Synced invoice for #${shipmentId}`, res.ok && data.ok ? "ok" : "error");
       await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
     } catch {
       notify(`Failed to sync invoice for #${shipmentId}`, "error");
@@ -743,6 +781,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
   };
 
   const openRateConModal = async (s: LiveOpsShipment) => {
+    const seq = ++rateconReqSeqRef.current;
     setRateconLoad(s);
     setRateconLoading(true);
     setRateconDoc(buildFallbackRateConDoc(s));
@@ -750,6 +789,7 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       const res = await fetch(`/api/loads/${encodeURIComponent(s.id)}/ratecon`, { credentials: "include" });
       if (res.ok) {
         const data = (await res.json()) as { summaryText?: string; printableHtml?: string };
+        if (seq !== rateconReqSeqRef.current) return;
         const fb = buildFallbackRateConDoc(s);
         setRateconDoc({
           summaryText: data.summaryText || fb.summaryText,
@@ -759,7 +799,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
     } catch {
       // Keep clean local RateCon preview
     } finally {
-      setRateconLoading(false);
+      if (seq === rateconReqSeqRef.current) {
+        setRateconLoading(false);
+      }
     }
   };
 
@@ -1355,6 +1397,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Match and assign carrier for load ${matchCarrierLoad.id}`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={submitMatchCarrier}
             className="w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl text-xs"
@@ -1372,8 +1417,10 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setMatchCarrierLoad(null)}
-                  className="p-1.5 rounded-lg"
+                  disabled={matchSaving}
+                  onClick={() => !matchSaving && setMatchCarrierLoad(null)}
+                  aria-label="Close match carrier dialog"
+                  className="p-1.5 rounded-lg disabled:opacity-45"
                   style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                 >
                   <X size={15} />
@@ -1486,8 +1533,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
               <div className="flex justify-end gap-2 pt-2" style={{ borderTop: "1px solid var(--pf-border)" }}>
                 <button
                   type="button"
-                  onClick={() => setMatchCarrierLoad(null)}
-                  className="px-3.5 py-2 rounded-xl font-medium"
+                  disabled={matchSaving}
+                  onClick={() => !matchSaving && setMatchCarrierLoad(null)}
+                  className="px-3.5 py-2 rounded-xl font-medium disabled:opacity-45"
                   style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                 >
                   Cancel
@@ -1509,10 +1557,13 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
       {/* MODAL 2: SEND / GENERATE RATE CONFIRMATION MODAL (↗ Send RC) */}
       {rateconLoad && rateconDoc && (
         <div
-          onClick={() => setRateconLoad(null)}
+          onClick={closeRateConModal}
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Rate confirmation for load ${rateconLoad.id}`}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-lg rounded-2xl overflow-hidden shadow-2xl text-xs"
             style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)", color: "var(--pf-text)" }}
@@ -1531,8 +1582,10 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setRateconLoad(null)}
-                  className="p-1.5 rounded-lg"
+                  disabled={rateconSaving}
+                  onClick={closeRateConModal}
+                  aria-label="Close rate confirmation dialog"
+                  className="p-1.5 rounded-lg disabled:opacity-45"
                   style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                 >
                   <X size={15} />
@@ -1576,21 +1629,37 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
 
                 <button
                   type="button"
+                  disabled={rateconSaving}
                   onClick={async () => {
-                    await fetch(`/api/loads/${encodeURIComponent(rateconLoad.id)}/ratecon-status`, {
-                      method: "PATCH",
-                      headers: { "Content-Type": "application/json" },
-                      credentials: "include",
-                      body: JSON.stringify({ rateconStatus: "Sent" }),
-                    });
-                    notify(`Marked RateCon Sent on Load #${rateconLoad.id}`);
-                    setRateconLoad(null);
-                    await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
+                    const targetId = rateconLoad.id;
+                    setRateconSaving(true);
+                    try {
+                      const res = await fetch(`/api/loads/${encodeURIComponent(targetId)}/ratecon-status`, {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        credentials: "include",
+                        body: JSON.stringify({ rateconStatus: "Sent" }),
+                      });
+                      const out = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string };
+                      if (!res.ok || out.ok === false) {
+                        notify(out.message || `Could not mark RateCon Sent on Load #${targetId}`, "error");
+                        return;
+                      }
+                      notify(out.message || `Marked RateCon Sent on Load #${targetId}`, "ok");
+                      rateconReqSeqRef.current += 1;
+                      setRateconLoading(false);
+                      setRateconLoad(null);
+                      await Promise.all([fetchServerLoads(), onRefreshBootstrap?.()]);
+                    } catch {
+                      notify(`Network error marking RateCon Sent on Load #${targetId}`, "error");
+                    } finally {
+                      setRateconSaving(false);
+                    }
                   }}
-                  className="py-2 px-3 rounded-xl font-bold inline-flex items-center justify-center gap-1.5"
+                  className="py-2 px-3 rounded-xl font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45"
                   style={{ background: "var(--pf-primary)", color: "var(--pf-primary-fg)" }}
                 >
-                  <CheckCircle2 size={13} /> Mark RateCon Sent
+                  <CheckCircle2 size={13} /> {rateconSaving ? "Saving…" : "Mark RateCon Sent"}
                 </button>
               </div>
             </div>
@@ -1605,6 +1674,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <form
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Edit shipment load ${editingLoad.id}`}
             onClick={(e) => e.stopPropagation()}
             onSubmit={submitEditModal}
             className="w-full max-w-2xl max-h-[92vh] flex flex-col rounded-2xl overflow-hidden shadow-2xl text-xs"
@@ -1631,8 +1703,10 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setEditingLoad(null)}
-                    className="p-1.5 rounded-lg"
+                    disabled={editSaving}
+                    onClick={() => !editSaving && setEditingLoad(null)}
+                    aria-label="Close edit shipment dialog"
+                    className="p-1.5 rounded-lg disabled:opacity-45"
                     style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                   >
                     <X size={15} />
@@ -1660,11 +1734,15 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                     onChange={(e) => setEditDraft({ ...editDraft, status: e.target.value })}
                     className="pf-input font-semibold"
                   >
+                    <option value="Quote">Quote</option>
                     <option value="Committed">Committed</option>
                     <option value="Dispatched">Dispatched</option>
                     <option value="In Transit">In Transit</option>
                     <option value="Delivered">Delivered</option>
                     <option value="Cancelled">Cancelled</option>
+                    {editDraft.status && !["Quote", "Committed", "Dispatched", "In Transit", "Delivered", "Cancelled"].includes(editDraft.status) && (
+                      <option value={editDraft.status}>{editDraft.status}</option>
+                    )}
                   </select>
                 </div>
                 <div>
@@ -1909,8 +1987,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setEditingLoad(null)}
-                    className="px-3.5 py-2 rounded-xl font-medium"
+                    disabled={editSaving}
+                    onClick={() => !editSaving && setEditingLoad(null)}
+                    className="px-3.5 py-2 rounded-xl font-medium disabled:opacity-45"
                     style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
                   >
                     Cancel
@@ -1937,6 +2016,9 @@ export const UnifiedDispatchView: React.FC<UnifiedDispatchViewProps> = ({
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Delete load ${confirmDeleteLoad.id}`}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-sm rounded-2xl p-5 space-y-3 shadow-2xl text-xs"
             style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-danger)", color: "var(--pf-text)" }}

@@ -85,8 +85,65 @@ export interface ExtensionInboxRow {
 export interface CaptureInboxResult {
   ok: boolean;
   items: ExtensionInboxRow[];
+  ingestOk?: boolean;
   outsideIframe?: boolean;
   error?: string;
+}
+
+const CHROME_EXT_ORIGIN_RE = /^chrome-extension:\/\/[a-z0-9-]+$/i;
+let cachedTrustedParentOrigin: string | null = null;
+
+function isTrustedOrigin(origin: string | null | undefined): origin is string {
+  if (!origin || typeof origin !== "string") return false;
+  if (origin === "https://mail.google.com") return true;
+  if (typeof window !== "undefined" && window.location?.origin && origin === window.location.origin) {
+    return true;
+  }
+  return CHROME_EXT_ORIGIN_RE.test(origin);
+}
+
+function originFromReferrer(referrer: string): string | null {
+  if (!referrer) return null;
+  const extMatch = referrer.match(/^(chrome-extension:\/\/[a-z0-9-]+)(?:[/?#]|$)/i);
+  if (extMatch) return extMatch[1];
+  try {
+    const parsed = new URL(referrer);
+    if (parsed.origin && parsed.origin !== "null") return parsed.origin;
+  } catch {
+    // Ignore malformed referrer
+  }
+  return null;
+}
+
+function resolveParentTargetOrigin(): string | null {
+  if (typeof window === "undefined") return null;
+  if (cachedTrustedParentOrigin && isTrustedOrigin(cachedTrustedParentOrigin)) {
+    return cachedTrustedParentOrigin;
+  }
+  const ancestor = window.location?.ancestorOrigins?.[0];
+  if (isTrustedOrigin(ancestor)) {
+    cachedTrustedParentOrigin = ancestor;
+    return ancestor;
+  }
+  if (typeof document !== "undefined" && document.referrer) {
+    const refOrigin = originFromReferrer(document.referrer);
+    if (isTrustedOrigin(refOrigin)) {
+      cachedTrustedParentOrigin = refOrigin;
+      return refOrigin;
+    }
+  }
+  return null;
+}
+
+function postToParent(message: unknown): boolean {
+  const targetOrigin = resolveParentTargetOrigin();
+  if (!targetOrigin) return false;
+  try {
+    window.parent.postMessage(message, targetOrigin);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface OpenGmailThreadInput {
@@ -174,7 +231,8 @@ export async function openEmailInGmail(input: OpenGmailThreadInput, timeoutMs = 
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (
@@ -188,8 +246,8 @@ export async function openEmailInGmail(input: OpenGmailThreadInput, timeoutMs = 
 
     const timer = window.setTimeout(() => finish(false), timeoutMs);
     window.addEventListener("message", onMessage);
-    window.parent.postMessage(
-      {
+    if (
+      !postToParent({
         type: "PF_EXT_BRIDGE",
         action: "openGmailThread",
         requestId,
@@ -199,9 +257,10 @@ export async function openEmailInGmail(input: OpenGmailThreadInput, timeoutMs = 
           threadId: input.threadId,
           query,
         },
-      },
-      "*",
-    );
+      })
+    ) {
+      finish(false);
+    }
   });
 
   if (!handledByExtension) {
@@ -235,7 +294,8 @@ export function captureGmailInbox(timeoutMs = 5000): Promise<CaptureInboxResult>
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (
@@ -265,6 +325,7 @@ export function captureGmailInbox(timeoutMs = 5000): Promise<CaptureInboxResult>
         finish({
           ok: Boolean(data.ok),
           items,
+          ingestOk: typeof data.ingestOk === "boolean" ? data.ingestOk : undefined,
           error: data.error ? String(data.error) : undefined,
         });
       }
@@ -279,7 +340,13 @@ export function captureGmailInbox(timeoutMs = 5000): Promise<CaptureInboxResult>
     }, timeoutMs);
 
     window.addEventListener("message", onMessage);
-    window.parent.postMessage({ type: "PF_EXT_BRIDGE", action: "captureInbox", requestId }, "*");
+    if (!postToParent({ type: "PF_EXT_BRIDGE", action: "captureInbox", requestId })) {
+      finish({
+        ok: false,
+        items: [],
+        error: "Untrusted or unavailable Gmail side-panel parent origin.",
+      });
+    }
   });
 }
 
@@ -357,7 +424,8 @@ export function captureGmailThread(timeoutMs = 4500): Promise<CaptureThreadResul
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
 
@@ -392,7 +460,13 @@ export function captureGmailThread(timeoutMs = 4500): Promise<CaptureThreadResul
     }, timeoutMs);
 
     window.addEventListener("message", onMessage);
-    window.parent.postMessage({ type: "PF_EXT_BRIDGE", action: "captureThread", requestId }, "*");
+    if (!postToParent({ type: "PF_EXT_BRIDGE", action: "captureThread", requestId })) {
+      finish({
+        ok: false,
+        thread: null,
+        error: "Untrusted or unavailable Gmail side-panel parent origin.",
+      });
+    }
   });
 }
 
@@ -421,7 +495,8 @@ export function captureGmailAttachments(timeoutMs = 4500): Promise<CaptureAttach
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (
@@ -449,7 +524,13 @@ export function captureGmailAttachments(timeoutMs = 4500): Promise<CaptureAttach
     }, timeoutMs);
 
     window.addEventListener("message", onMessage);
-    window.parent.postMessage({ type: "PF_EXT_BRIDGE", action: "captureAttachments", requestId }, "*");
+    if (!postToParent({ type: "PF_EXT_BRIDGE", action: "captureAttachments", requestId })) {
+      finish({
+        ok: false,
+        attachments: [],
+        error: "Untrusted or unavailable Gmail side-panel parent origin.",
+      });
+    }
   });
 }
 
@@ -494,7 +575,8 @@ export async function insertGmailReply(payload: InsertGmailReplyInput, timeoutMs
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (
@@ -514,8 +596,8 @@ export async function insertGmailReply(payload: InsertGmailReplyInput, timeoutMs
     }, timeoutMs);
 
     window.addEventListener("message", onMessage);
-    window.parent.postMessage(
-      {
+    if (
+      !postToParent({
         type: "PF_EXT_BRIDGE",
         action: "insertReply",
         requestId,
@@ -524,9 +606,10 @@ export async function insertGmailReply(payload: InsertGmailReplyInput, timeoutMs
           html: payload.html,
           subject: payload.subject,
         },
-      },
-      "*",
-    );
+      })
+    ) {
+      finish({ ok: false });
+    }
   });
 
   if (bridgeOutcome.ok) {
@@ -597,7 +680,8 @@ export async function getPanelPref<K extends AllowedPanelPrefKey>(
       };
 
       const onMessage = (event: MessageEvent) => {
-        if (event.source !== window.parent) return;
+        if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+        cachedTrustedParentOrigin = event.origin;
         const data = event.data;
         if (!data || typeof data !== "object") return;
         if (
@@ -617,7 +701,9 @@ export async function getPanelPref<K extends AllowedPanelPrefKey>(
 
       const timer = window.setTimeout(() => finish(undefined), 700);
       window.addEventListener("message", onMessage);
-      window.parent.postMessage({ type: "PF_EXT_BRIDGE", action: "storageGet", requestId, key }, "*");
+      if (!postToParent({ type: "PF_EXT_BRIDGE", action: "storageGet", requestId, key })) {
+        finish(undefined);
+      }
     });
 
     if (remoteVal !== undefined && remoteVal !== null) {
@@ -672,7 +758,8 @@ export async function setPanelPref<K extends AllowedPanelPrefKey>(
     };
 
     const onMessage = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isTrustedOrigin(event.origin)) return;
+      cachedTrustedParentOrigin = event.origin;
       const data = event.data;
       if (!data || typeof data !== "object") return;
       if (
@@ -684,12 +771,13 @@ export async function setPanelPref<K extends AllowedPanelPrefKey>(
       }
     };
 
-    const timer = window.setTimeout(() => finish(true), 700);
+    const timer = window.setTimeout(() => finish(false), 700);
     window.addEventListener("message", onMessage);
-    window.parent.postMessage(
-      { type: "PF_EXT_BRIDGE", action: "storageSet", requestId, key, value, payload: { key, value } },
-      "*",
-    );
+    if (
+      !postToParent({ type: "PF_EXT_BRIDGE", action: "storageSet", requestId, key, value, payload: { key, value } })
+    ) {
+      finish(false);
+    }
   });
 }
 
@@ -701,7 +789,13 @@ export function subscribeGmailThreadContext(
   onContext: (ctx: Partial<CapturedGmailThread>) => void,
 ): () => void {
   const handler = (event: MessageEvent) => {
-    if (isInsideExtensionIframe() && event.source !== window.parent) return;
+    if (!isTrustedOrigin(event.origin)) return;
+    if (isInsideExtensionIframe()) {
+      if (event.source !== window.parent) return;
+      cachedTrustedParentOrigin = event.origin;
+    } else if (event.source !== window) {
+      return;
+    }
     const data = event.data;
     if (!data || typeof data !== "object") return;
 

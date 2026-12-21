@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LoadEntry } from "@shared/load-entry";
 import type {
   CarrierOption,
@@ -72,6 +72,7 @@ export interface GmailToolkitPanelProps {
   onUploadPod?: (shipmentId: string) => void;
   onRefresh?: () => Promise<void>;
   onOpenDashboardLoad?: (shipmentId: string) => void;
+  requestedView?: { view: PanelViewId; nonce: number } | null;
 }
 
 function createInitialQuoteState(entry: LoadEntry): QuoteDraftState {
@@ -120,6 +121,7 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
   onUploadPod,
   onRefresh,
   onOpenDashboardLoad,
+  requestedView = null,
 }) => {
   const safeShipments = useMemo(() => shipments.filter((s) => !isHiddenCustomer(s.customer)), [shipments]);
   const safeCustomers = useMemo(() => customers.filter((c) => !isHiddenCustomer(c.name)), [customers]);
@@ -159,6 +161,12 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
     },
     [fullScreen],
   );
+
+  useEffect(() => {
+    if (requestedView?.view) {
+      navigateView(requestedView.view);
+    }
+  }, [requestedView?.nonce, requestedView?.view, navigateView]);
 
   // Sync browser back/forward ?view= changes
   useEffect(() => {
@@ -218,28 +226,45 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
     [session, bootstrapUser],
   );
 
+  const apiCtxRef = useRef<PanelApiContext>(apiCtx);
+  const shipmentsRef = useRef<OpsShipment[]>(shipments);
+  const lastAuthHydrateKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    apiCtxRef.current = apiCtx;
+  }, [apiCtx]);
+  useEffect(() => {
+    shipmentsRef.current = shipments;
+  }, [shipments]);
+
   const loadPanelMemoryAndTasks = useCallback(async () => {
     try {
-      const [sess, draftsRes, knowRes, apRes, taiStatusRes] = await Promise.all([
-        fetchPanelSession(),
-        panelFetchJson<{ ok?: boolean; drafts?: PanelSavedDraft[] }>("/api/panel/drafts", { method: "GET" }, apiCtx),
-        panelFetchJson<{ ok?: boolean; rules?: PanelKnowledgeRule[]; learnedCount?: number }>(
-          "/api/panel/knowledge",
-          { method: "GET" },
-          apiCtx,
-        ),
-        panelFetchJson<{ ok?: boolean; tasks?: Array<Record<string, unknown>> }>(
-          "/api/panel/ap-tasks",
-          { method: "GET" },
-          apiCtx,
-        ),
-        panelFetchJson<{ ok?: boolean; baseUrl?: string }>("/api/tai/booking/status", { method: "GET" }, apiCtx),
-      ]);
-
+      const sess = await fetchPanelSession();
       if (sess) {
         setSession(sess);
         setAccountDriftWarning(null);
       }
+      const effectiveCtx: PanelApiContext = {
+        ...apiCtxRef.current,
+        expectedEmail: sess?.user?.email || apiCtxRef.current.expectedEmail,
+        csrfToken: sess?.csrfToken || apiCtxRef.current.csrfToken,
+      };
+      lastAuthHydrateKeyRef.current = `${effectiveCtx.expectedEmail || ""}|${effectiveCtx.csrfToken || ""}`;
+
+      const [draftsRes, knowRes, apRes, taiStatusRes] = await Promise.all([
+        panelFetchJson<{ ok?: boolean; drafts?: PanelSavedDraft[] }>("/api/panel/drafts", { method: "GET" }, effectiveCtx),
+        panelFetchJson<{ ok?: boolean; rules?: PanelKnowledgeRule[]; learnedCount?: number }>(
+          "/api/panel/knowledge",
+          { method: "GET" },
+          effectiveCtx,
+        ),
+        panelFetchJson<{ ok?: boolean; tasks?: Array<Record<string, unknown>> }>(
+          "/api/panel/ap-tasks",
+          { method: "GET" },
+          effectiveCtx,
+        ),
+        panelFetchJson<{ ok?: boolean; baseUrl?: string }>("/api/tai/booking/status", { method: "GET" }, effectiveCtx),
+      ]);
+
       if (draftsRes.ok && Array.isArray(draftsRes.data.drafts)) {
         setSavedDrafts(draftsRes.data.drafts);
       }
@@ -249,7 +274,7 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
         setLearnedCount(typeof knowRes.data.learnedCount === "number" ? knowRes.data.learnedCount : rules.length);
       }
       if (apRes.ok && Array.isArray(apRes.data.tasks)) {
-        setApTasks(apRes.data.tasks.map((t) => normalizeApTaskRecord(t, shipments)));
+        setApTasks(apRes.data.tasks.map((t) => normalizeApTaskRecord(t, shipmentsRef.current)));
       }
       if (taiStatusRes.ok && typeof taiStatusRes.data.baseUrl === "string") {
         setTaiPortalUrl(taiStatusRes.data.baseUrl);
@@ -257,11 +282,20 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
     } catch {
       // Keep graceful local state when offline or warming up
     }
-  }, [apiCtx, shipments]);
+  }, []);
 
   useEffect(() => {
     void loadPanelMemoryAndTasks();
-  }, []);
+  }, [loadPanelMemoryAndTasks]);
+
+  useEffect(() => {
+    const email = session?.user?.email || bootstrapUser?.email || "";
+    const csrf = session?.csrfToken || "";
+    const nextKey = `${email}|${csrf}`;
+    if (lastAuthHydrateKeyRef.current !== null && email && nextKey !== lastAuthHydrateKeyRef.current) {
+      void loadPanelMemoryAndTasks();
+    }
+  }, [session?.user?.email, session?.csrfToken, bootstrapUser?.email, loadPanelMemoryAndTasks]);
 
   // Subscribe to passive Gmail thread context notifications from extension wrapper
   useEffect(() => {
@@ -272,6 +306,7 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
         timestamp: ctx.timestamp ?? prev?.timestamp ?? "",
         bodyText: ctx.bodyText ?? prev?.bodyText ?? "",
         permalink: ctx.permalink ?? prev?.permalink ?? "",
+        messageId: ctx.messageId ?? prev?.messageId,
         attachments: ctx.attachments ?? prev?.attachments ?? [],
       }));
     });
@@ -282,6 +317,8 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
     try {
       await Promise.all([onRefresh?.(), loadPanelMemoryAndTasks()]);
       notify("Refreshed live shipments, exceptions & staff session");
+    } catch {
+      notify("Failed to refresh live data", "error");
     } finally {
       setRefreshing(false);
     }
@@ -296,48 +333,69 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
   );
 
   const handleQuickCaptureToBuilder = useCallback(async () => {
-    const cap = await captureGmailThread();
-    if (cap.ok && cap.thread) {
-      setLiveThread(cap.thread);
-      const { ok, data } = await panelFetchJson<{ ok?: boolean; entry?: LoadEntry; summary?: string }>(
-        "/api/extract-email",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            subject: cap.thread.subject,
-            sender: cap.thread.sender,
-            bodyText: cap.thread.bodyText,
-          }),
-        },
-        apiCtx,
-      );
-      if (ok && data.entry) {
-        onBuilderChange(data.entry);
-        notify(data.summary || "Extracted open Gmail thread into Load Builder");
+    try {
+      const cap = await captureGmailThread();
+      if (cap.ok && cap.thread) {
+        setLiveThread(cap.thread);
+        const { ok, data } = await panelFetchJson<{ ok?: boolean; entry?: LoadEntry; summary?: string; message?: string }>(
+          "/api/extract-email",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              subject: cap.thread.subject,
+              sender: cap.thread.sender,
+              bodyText: cap.thread.bodyText,
+            }),
+          },
+          apiCtxRef.current,
+        );
+        if (ok && data.entry) {
+          onBuilderChange(data.entry);
+          notify(data.summary || "Extracted open Gmail thread into Load Builder");
+        } else {
+          notify(data.message || "Could not extract load fields from Gmail thread.", "error");
+        }
+      } else if (!cap.ok) {
+        notify(cap.error || "Could not capture the open Gmail thread.", "error");
       }
+      navigateView("build-load");
+    } catch (err) {
+      notify(`Capture failed: ${err instanceof Error ? err.message : String(err)}`, "error");
     }
-    navigateView("build-load");
-  }, [apiCtx, navigateView, notify, onBuilderChange]);
+  }, [navigateView, notify, onBuilderChange]);
 
-  // Compute live Attention count across all 4 alert sections + AP load checks (excluding Cancelled & covered loads)
+  // Compute live Attention count aligned with AttentionView (excluding hidden customers)
   const attentionCount = useMemo(() => {
-    const uncovered = shipments.filter((raw) => {
+    const uncovered = safeShipments.filter((raw) => {
       const s = raw as LiveOpsShipment;
       const isCancelled = s.stage === "Cancelled" || /cancel/i.test(String(s.rawStatus || ""));
       if (isCancelled || s.stage === "Delivered") return false;
       return !s.carrier.trim();
     }).length;
-    const mismatches = shipments.filter((raw) => {
+    const mismatches = safeShipments.filter((raw) => {
       const s = raw as LiveOpsShipment;
-      if (s.stage === "Cancelled") return false;
-      return Boolean(s.mismatchNote) || !s.po.trim();
+      return Boolean(s.mismatchNote) || (s.buy > 0 && s.sell < s.buy) || !s.po.trim();
     }).length;
-    const missingPods = shipments.filter((s) => s.stage === "Delivered" && s.podCount === 0).length;
-    const containerAlerts = shipments.filter((s) => Boolean(s.operationalNote)).length;
-    const unappliedEmails = crucialEmails.filter((e) => !e.applied).length;
+    const mismatchEmails = crucialEmails.filter(
+      (e) => !e.applied && (e.diffType === "rate_mismatch" || e.diffType === "missing_po"),
+    ).length;
+    const missingPods = safeShipments.filter((s) => s.stage === "Delivered" && s.podCount === 0).length;
+    const missingPodEmails = crucialEmails.filter((e) => !e.applied && e.diffType === "missing_pod").length;
+    const containerAlerts = safeShipments.filter(
+      (s) =>
+        Boolean(s.operationalNote) ||
+        Boolean(s.containerEvents && s.containerEvents.some((ev) => ev.kind === "tonu" || ev.kind === "exception")),
+    ).length;
+    const unbookedTenders = crucialEmails.filter((e) => !e.applied && e.diffType === "new_tender").length;
     const openAp = apTasks.filter((t) => !isApTaskResolved(t.status)).length;
-    return uncovered + mismatches + missingPods + containerAlerts + unappliedEmails + openAp;
-  }, [shipments, crucialEmails, apTasks]);
+    return uncovered + mismatches + mismatchEmails + missingPods + missingPodEmails + containerAlerts + unbookedTenders + openAp;
+  }, [safeShipments, crucialEmails, apTasks]);
+
+  const reconnectHref = useMemo(() => {
+    if (typeof window === "undefined") return "/auth/login";
+    const returnTo = `${window.location.pathname}${window.location.search}`;
+    return `/auth/login?returnTo=${encodeURIComponent(returnTo)}`;
+  }, [view]);
 
   const openApCount = useMemo(
     () => apTasks.filter((t) => !isApTaskResolved(t.status)).length || (kpis?.openApTasks ?? 0),
@@ -379,7 +437,7 @@ export const GmailToolkitPanel: React.FC<GmailToolkitPanelProps> = ({
           style={{ background: "#3a1a1a", color: "#fca5a5", borderBottom: "1px solid #6b2a2a" }}
         >
           <span className="truncate">⚠ {accountDriftWarning}</span>
-          <a href="/auth/login" className="underline font-bold shrink-0">
+          <a href={reconnectHref} className="underline font-bold shrink-0">
             Reconnect
           </a>
         </div>

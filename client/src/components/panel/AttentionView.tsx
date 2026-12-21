@@ -62,6 +62,7 @@ export const AttentionView: React.FC<AttentionViewProps> = ({
         mismatchLoads.length +
         mismatchEmails.length +
         missingPodLoads.length +
+        missingPodEmails.length +
         containerExceptions.length +
         openApAndTenders.length +
         unbookedTenders.length,
@@ -172,14 +173,20 @@ export const AttentionView: React.FC<AttentionViewProps> = ({
               style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
             >
               <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => em.loadId !== "NEW" && onInspectLoad(em.loadId, "dispatch")}
-                  className="font-mono font-bold hover:underline"
-                  style={{ color: "var(--pf-action)" }}
-                >
-                  #{em.loadId} · {em.diffLabel}
-                </button>
+                {em.loadId !== "NEW" ? (
+                  <button
+                    type="button"
+                    onClick={() => onInspectLoad(em.loadId, "dispatch")}
+                    className="font-mono font-bold hover:underline"
+                    style={{ color: "var(--pf-action)" }}
+                  >
+                    #{em.loadId} · {em.diffLabel}
+                  </button>
+                ) : (
+                  <span className="font-mono font-bold" style={{ color: "var(--pf-action)" }}>
+                    NEW · {em.diffLabel}
+                  </span>
+                )}
                 <span className="font-mono font-bold" style={{ color: "var(--pf-primary)" }}>
                   {em.diffValue}
                 </span>
@@ -251,10 +258,60 @@ export const AttentionView: React.FC<AttentionViewProps> = ({
         >
           <div className="flex items-center justify-between text-[11px] font-bold">
             <span className="inline-flex items-center gap-1.5" style={{ color: "var(--pf-danger)" }}>
-              <FileWarning size={12} /> 3. Missing PODs ({missingPodLoads.length})
+              <FileWarning size={12} /> 3. Missing PODs ({missingPodLoads.length + missingPodEmails.length})
             </span>
           </div>
-          {missingPodLoads.length === 0 ? (
+          {missingPodEmails.map((em) => (
+            <div
+              key={em.id}
+              className="p-2 rounded-lg space-y-1.5 text-xs"
+              style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
+            >
+              <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                {em.loadId !== "NEW" ? (
+                  <button
+                    type="button"
+                    onClick={() => onInspectLoad(em.loadId, "dispatch")}
+                    className="font-mono font-bold hover:underline"
+                    style={{ color: "var(--pf-action)" }}
+                  >
+                    #{em.loadId} · {em.diffLabel}
+                  </button>
+                ) : (
+                  <span className="font-mono font-bold" style={{ color: "var(--pf-action)" }}>
+                    NEW · {em.diffLabel}
+                  </span>
+                )}
+                <span className="font-mono font-bold" style={{ color: "var(--pf-primary)" }}>
+                  {em.diffValue}
+                </span>
+              </div>
+              <div className="text-[11px] truncate" style={{ color: "var(--pf-text-muted)" }}>
+                {em.subject}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void onApplyEmailAction(em)}
+                  className="flex-1 py-1 px-2 rounded text-[10px] font-bold"
+                  style={{ background: "var(--pf-action)", color: "#ffffff" }}
+                >
+                  {em.ctaLabel}
+                </button>
+                {em.loadId !== "NEW" && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectLoad(em.loadId, "dispatch")}
+                    className="py-1 px-2 rounded text-[10px] font-medium"
+                    style={{ background: "var(--pf-surface)", border: "1px solid var(--pf-border)" }}
+                  >
+                    Inspect
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {missingPodLoads.length === 0 && missingPodEmails.length === 0 ? (
             <div className="text-[11px]" style={{ color: "var(--pf-text-muted)" }}>
               ✓ All delivered loads have verified PODs in TAI.
             </div>

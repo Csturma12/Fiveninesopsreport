@@ -21,6 +21,7 @@ import {
 } from "./extensionBridge";
 import { panelFetchJson, type PanelApiContext } from "./panelApi";
 import {
+  escapeHtml,
   openPrintableHtmlWindow,
   type PanelKnowledgeRule,
   type PanelSavedDraft,
@@ -163,16 +164,23 @@ function buildOrderConfirmationReply(entry: LoadEntry): { text: string; html: st
     .filter(Boolean)
     .join("\n");
 
+  const esc = escapeHtml;
+  const itemsHtml = entry.items
+    .map(
+      (i) =>
+        `${esc(i.piecesTotal)} ${esc(i.packagingType)} — ${esc(i.description)} (${esc(i.weightTotal.toLocaleString())} lbs)`,
+    )
+    .join("<br/>");
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Order Summary</title>
   <style>body{font-family:system-ui,-apple-system,sans-serif;padding:28px;font-size:13px;color:#0f172a}
   .bar{height:4px;background:linear-gradient(90deg,#12345a 0%,#1768b2 48%,#21b975 82%,#66d9a2 100%);margin-bottom:14px}
   .box{border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin-top:10px}</style></head>
-  <body><div class="bar"></div><h2>Order Confirmation · PO ${entry.references.customerPO || "TBD"}</h2>
-  <div class="box"><strong>Customer:</strong> ${entry.customer.name || "Spot"} &nbsp;|&nbsp; <strong>Equipment:</strong> ${entry.equipment.trailerType} &nbsp;|&nbsp; <strong>Rate:</strong> $${totals.totalSell.toLocaleString()}</div>
-  <div class="box"><strong>Pickup:</strong> ${pick?.companyName} (${pick?.city}, ${pick?.state} ${pick?.zipCode}) on ${pick?.readyDate}<br/>
-  <strong>Delivery:</strong> ${drop?.companyName} (${drop?.city}, ${drop?.state} ${drop?.zipCode}) on ${drop?.readyDate}</div>
-  <div class="box"><strong>Commodity (${totals.totalPieces} pcs / ${totals.totalWeight.toLocaleString()} lbs):</strong><br/>
-  ${entry.items.map((i) => `${i.piecesTotal} ${i.packagingType} — ${i.description} (${i.weightTotal.toLocaleString()} lbs)`).join("<br/>")}</div>
+  <body><div class="bar"></div><h2>Order Confirmation · PO ${esc(entry.references.customerPO || "TBD")}</h2>
+  <div class="box"><strong>Customer:</strong> ${esc(entry.customer.name || "Spot")} &nbsp;|&nbsp; <strong>Equipment:</strong> ${esc(entry.equipment.trailerType)} &nbsp;|&nbsp; <strong>Rate:</strong> $${esc(totals.totalSell.toLocaleString())}</div>
+  <div class="box"><strong>Pickup:</strong> ${esc(pick?.companyName || "")} (${esc(pick?.city || "")}, ${esc(pick?.state || "")} ${esc(pick?.zipCode || "")}) on ${esc(pick?.readyDate || "")}<br/>
+  <strong>Delivery:</strong> ${esc(drop?.companyName || "")} (${esc(drop?.city || "")}, ${esc(drop?.state || "")} ${esc(drop?.zipCode || "")}) on ${esc(drop?.readyDate || "")}</div>
+  <div class="box"><strong>Commodity (${esc(totals.totalPieces)} pcs / ${esc(totals.totalWeight.toLocaleString())} lbs):</strong><br/>
+  ${itemsHtml}</div>
   <script>window.onload=()=>setTimeout(()=>window.print(),250);</script></body></html>`;
 
   return { text, html };
@@ -241,6 +249,8 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
       onChange(data.entry);
       setAlternateEquip(Array.isArray(data.alternateEquipment) ? data.alternateEquipment : []);
       onToast(data.summary || "Extracted tender directly into Load Builder!");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Network error extracting load fields.", "error");
     } finally {
       setBusy(false);
     }
@@ -266,6 +276,8 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
         sender: res.thread.sender,
         bodyText: res.thread.bodyText,
       });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to capture Gmail thread.", "error");
     } finally {
       setBusy(false);
     }
@@ -281,6 +293,8 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
       } else {
         onToast(res.error || "No Gmail attachments detected — choose a PDF or image file.", "error");
       }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to read Gmail attachments.", "error");
     } finally {
       setBusy(false);
     }
@@ -318,15 +332,23 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
         apiCtx,
       );
 
-      const transcript =
-        data.transcript ||
-        params.rawText ||
-        `Tender File: ${params.filename}\nCustomer: ${entry.customer.name || "Customer"}\nPickup: ${entry.stops[0]?.city || "Origin"}, ${entry.stops[0]?.state || ""} -> Delivery: ${entry.stops[entry.stops.length - 1]?.city || "Destination"}, ${entry.stops[entry.stops.length - 1]?.state || ""}`;
+      if (!ok || data.ok === false) {
+        onToast(data.message || `Failed to transcribe ${params.filename}.`, "error");
+        return;
+      }
+
+      const transcript = (data.transcript || params.rawText || "").trim();
+      if (!transcript) {
+        onToast(data.message || `No text could be extracted from ${params.filename}.`, "error");
+        return;
+      }
 
       setTranscriptFilename(params.filename);
       setPendingTranscript(transcript);
-      setPendingExtractedEntry(ok && data.entry ? data.entry : null);
+      setPendingExtractedEntry(data.entry ?? null);
       onToast(`Transcribed ${params.filename} — review & confirm transcript below.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `Failed to transcribe ${params.filename}.`, "error");
     } finally {
       setBusy(false);
     }
@@ -372,6 +394,8 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
       }
       setPendingTranscript("");
       setPendingExtractedEntry(null);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to confirm extracted transcript.", "error");
     } finally {
       setBusy(false);
     }
@@ -384,7 +408,7 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
       const drop = entry.stops[entry.stops.length - 1];
       const title = `${entry.customer.name || "Spot"} · ${pick?.city || "Origin"}, ${pick?.state || ""} → ${drop?.city || "Dest"}, ${drop?.state || ""}`;
 
-      await panelFetchJson(
+      const draftRes = await panelFetchJson<{ ok?: boolean; message?: string }>(
         "/api/panel/drafts",
         {
           method: "POST",
@@ -398,10 +422,11 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
         },
         apiCtx,
       );
+      const draftOk = draftRes.ok && draftRes.data.ok !== false;
 
       const ruleSummary = `${entry.customer.name || "Customer"} (${pick?.city || ""}${pick?.state ? `, ${pick.state}` : ""} → ${drop?.city || ""}${drop?.state ? `, ${drop.state}` : ""}): default ${entry.equipment.trailerType}${entry.specialInstructions ? ` · ${entry.specialInstructions}` : ""}`;
 
-      const { ok, data } = await panelFetchJson<{ ok?: boolean; learnedCount?: number; message?: string }>(
+      const ruleRes = await panelFetchJson<{ ok?: boolean; learnedCount?: number; message?: string }>(
         "/api/panel/knowledge",
         {
           method: "POST",
@@ -414,13 +439,22 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
         },
         apiCtx,
       );
+      const ruleOk = ruleRes.ok && ruleRes.data.ok !== false;
 
-      await onRefreshMemory();
-      onToast(
-        ok && data.ok !== false
-          ? `Saved draft & learned rule (${data.learnedCount ?? learnedCount + 1} learned)`
-          : "Saved draft locally!",
-      );
+      if (draftOk || ruleOk) {
+        await onRefreshMemory();
+      }
+      if (draftOk && ruleOk) {
+        onToast(`Saved draft & learned rule (${ruleRes.data.learnedCount ?? learnedCount + 1} learned)`, "ok");
+      } else if (draftOk) {
+        onToast(ruleRes.data.message || "Saved draft, but failed to save learned rule.", "error");
+      } else if (ruleOk) {
+        onToast(draftRes.data.message || "Saved rule, but failed to save draft.", "error");
+      } else {
+        onToast(draftRes.data.message || ruleRes.data.message || "Failed to save draft and learned rule.", "error");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Network error saving draft.", "error");
     } finally {
       setSavingLearn(false);
     }
@@ -428,22 +462,28 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
 
   const handleAddManualRule = async () => {
     if (!customRuleText.trim()) return;
-    const { ok } = await panelFetchJson(
-      "/api/panel/knowledge",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          customerName: entry.customer.name || "General",
-          category: "customer",
-          ruleText: customRuleText.trim(),
-        }),
-      },
-      apiCtx,
-    );
-    if (ok) {
-      setCustomRuleText("");
-      await onRefreshMemory();
-      onToast("Added reusable Continuous Memory rule!");
+    try {
+      const { ok, data } = await panelFetchJson<{ ok?: boolean; message?: string }>(
+        "/api/panel/knowledge",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            customerName: entry.customer.name || "General",
+            category: "customer",
+            ruleText: customRuleText.trim(),
+          }),
+        },
+        apiCtx,
+      );
+      if (ok && data.ok !== false) {
+        setCustomRuleText("");
+        await onRefreshMemory();
+        onToast("Added reusable Continuous Memory rule!");
+      } else {
+        onToast(data.message || "Failed to save Continuous Memory rule.", "error");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Network error saving rule.", "error");
     }
   };
 
@@ -660,14 +700,18 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
                   const file = e.target.files?.[0];
                   e.target.value = "";
                   if (!file) return;
-                  const b64 = await fileToBase64(file);
-                  const rawTxt = file.type.startsWith("text/") ? await file.text().catch(() => "") : undefined;
-                  await runTranscribeAttachment({
-                    filename: file.name,
-                    mimeType: file.type || "application/pdf",
-                    dataBase64: b64,
-                    rawText: rawTxt,
-                  });
+                  try {
+                    const b64 = await fileToBase64(file);
+                    const rawTxt = file.type.startsWith("text/") ? await file.text().catch(() => "") : undefined;
+                    await runTranscribeAttachment({
+                      filename: file.name,
+                      mimeType: file.type || "application/pdf",
+                      dataBase64: b64,
+                      rawText: rawTxt,
+                    });
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : `Failed to read ${file.name}.`, "error");
+                  }
                 }}
               />
 
@@ -808,7 +852,7 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
           </div>
           {knowledgeRules.length === 0 ? (
             <div style={{ color: "var(--pf-text-muted)" }}>
-              No rules saved yet — click <strong>Save &amp; Learn</strong> on any reviewed tender.
+              No rules saved yet — click <strong>Save draft</strong> on any reviewed tender.
             </div>
           ) : (
             <div className="space-y-1 max-h-40 overflow-y-auto pf-scroll">
@@ -835,7 +879,7 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
           <div className="font-bold text-xs">Saved In-Progress Drafts ({savedDrafts.length})</div>
           {savedDrafts.length === 0 ? (
             <div style={{ color: "var(--pf-text-muted)" }}>
-              No saved drafts yet — click <strong>Save &amp; Learn</strong> to save your current builder state.
+              No saved drafts yet — click <strong>Save draft</strong> to save your current builder state.
             </div>
           ) : (
             savedDrafts.map((d) => (
@@ -894,7 +938,11 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
               type="button"
               onClick={() => {
                 const doc = buildOrderConfirmationReply(entry);
-                openPrintableHtmlWindow("Order Confirmation", doc.html);
+                const opened = openPrintableHtmlWindow("Order Confirmation", doc.html);
+                onToast(
+                  opened ? "Opened printable Order Confirmation" : "Pop-up blocked — use Insert into Gmail instead",
+                  opened ? "ok" : "error",
+                );
               }}
               className="py-1.5 px-2 rounded text-[11px] font-semibold inline-flex items-center justify-center gap-1"
               style={{ background: "var(--pf-surface-raised)", border: "1px solid var(--pf-border)" }}
@@ -918,7 +966,7 @@ export const LoadBuilderPanelView: React.FC<LoadBuilderPanelViewProps> = ({
         onOpenQuoteBuilder={() => onNavigate("quote-builder")}
         externalCreateSignal={triggerCreateSignal}
         onBooked={onBooked}
-        onToast={(msg) => onToast(msg)}
+        onToast={(msg: string, kind?: "ok" | "error") => onToast(msg, kind)}
         onExtractSampleTender={onExtractSampleTender}
       />
     </div>

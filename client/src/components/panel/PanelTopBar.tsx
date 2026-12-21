@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { OpsShipment } from "@shared/tai-webhook-schema";
 import { Bot, ChevronLeft, Inbox, LayoutGrid, PlusCircle, RefreshCw, Search, X } from "lucide-react";
 import {
@@ -53,6 +53,15 @@ export const PanelTopBar: React.FC<PanelTopBarProps> = ({
   const [searchFocused, setSearchFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeUser = session?.user || fallbackUser || null;
   const staffDisplayName = useMemo(() => {
@@ -65,7 +74,7 @@ export const PanelTopBar: React.FC<PanelTopBarProps> = ({
     return String(raw).split(" ")[0];
   }, [activeUser]);
 
-  const staffEmail = activeUser?.email || "chriss@primarycompanies.com";
+  const staffEmail = activeUser?.email || "";
 
   const oauthHref = useMemo(() => {
     if (typeof window === "undefined") return "/auth/login";
@@ -155,8 +164,22 @@ export const PanelTopBar: React.FC<PanelTopBarProps> = ({
               ref={inputRef}
               id="universal-search-input"
               value={universalQuery}
-              onFocus={() => setSearchFocused(true)}
-              onBlur={() => window.setTimeout(() => setSearchFocused(false), 180)}
+              onFocus={() => {
+                if (blurTimerRef.current !== null) {
+                  window.clearTimeout(blurTimerRef.current);
+                  blurTimerRef.current = null;
+                }
+                setSearchFocused(true);
+              }}
+              onBlur={() => {
+                if (blurTimerRef.current !== null) {
+                  window.clearTimeout(blurTimerRef.current);
+                }
+                blurTimerRef.current = window.setTimeout(() => {
+                  blurTimerRef.current = null;
+                  setSearchFocused(false);
+                }, 180);
+              }}
               onChange={(e) => onUniversalQueryChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && universalQuery.trim()) {
@@ -257,119 +280,127 @@ export const PanelTopBar: React.FC<PanelTopBarProps> = ({
           )}
         </div>
 
-        {/* Right: Signature Five Nines Signal Emerald Connection Dot */}
+        {/* Right: Signature Five Nines Signal Emerald Connection Dot (amber when signed out) */}
         <button
           type="button"
           onClick={() => setMenuOpen((v) => !v)}
           className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 hover:bg-white/5 transition-colors"
-          title={`Connected as ${staffEmail} · Zoom ${zoom}% · Click for controls`}
+          title={
+            activeUser
+              ? `Connected as ${staffEmail || staffDisplayName} · Zoom ${zoom}% · Click for controls`
+              : `Not signed in · Zoom ${zoom}% · Click for controls`
+          }
           aria-label="Toggle session, zoom, and refresh controls"
+          aria-expanded={menuOpen}
         >
           <span
             className="w-2.5 h-2.5 rounded-full block"
             style={{
-              background: "#21b975",
-              boxShadow: "0 0 8px rgba(33, 185, 117, 0.6)",
+              background: activeUser ? "#21b975" : "#d89b3c",
+              boxShadow: activeUser
+                ? "0 0 8px rgba(33, 185, 117, 0.6)"
+                : "0 0 8px rgba(216, 155, 60, 0.5)",
             }}
           />
         </button>
 
-        {/* Session, Zoom (75%-130%) & Refresh Popover (kept mounted in DOM for instant keyboard & test access) */}
-        <div
-          className={`absolute right-3 top-full mt-1.5 w-64 rounded-2xl p-3 shadow-2xl space-y-2.5 z-50 transition-all ${
-            menuOpen ? "opacity-100 pointer-events-auto translate-y-0" : "opacity-0 pointer-events-none -translate-y-1"
-          }`}
-          style={{ background: "#13171d", border: "1px solid #222933", color: "#f8fafc" }}
-          aria-hidden={!menuOpen}
-        >
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <div className="min-w-0">
-              <div className="font-semibold truncate" style={{ color: "#66d9a2" }}>
-                ✓ {staffDisplayName}
-              </div>
-              <div className="text-[10px] font-mono truncate" style={{ color: "#94a3b8" }}>
-                {staffEmail}
-              </div>
-            </div>
-            <a
-              href={oauthHref}
-              className="px-2 py-1 rounded-lg text-[10px] font-semibold shrink-0"
-              style={{ background: "#1768b2", color: "#ffffff" }}
-            >
-              Reconnect OAuth
-            </a>
-          </div>
-
-          {/* Panel Zoom Controls */}
+        {/* Session, Zoom (75%-130%) & Refresh Popover (mounted only when open so closed buttons stay out of tab order) */}
+        {menuOpen && (
           <div
-            className="flex items-center justify-between gap-2 pt-2 text-xs"
-            style={{ borderTop: "1px solid #222936" }}
+            className="absolute right-3 top-full mt-1.5 w-64 rounded-2xl p-3 shadow-2xl space-y-2.5 z-50"
+            style={{ background: "#13171d", border: "1px solid #222933", color: "#f8fafc" }}
           >
-            <span className="text-[11px]" style={{ color: "#8b95a5" }}>
-              Panel Zoom
-            </span>
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <div className="font-semibold truncate" style={{ color: activeUser ? "#66d9a2" : "#d89b3c" }}>
+                  {activeUser ? `✓ ${staffDisplayName}` : "Not signed in"}
+                </div>
+                {staffEmail && (
+                  <div className="text-[10px] font-mono truncate" style={{ color: "#94a3b8" }}>
+                    {staffEmail}
+                  </div>
+                )}
+              </div>
+              <a
+                href={oauthHref}
+                className="px-2 py-1 rounded-lg text-[10px] font-semibold shrink-0"
+                style={{ background: "#1768b2", color: "#ffffff" }}
+              >
+                {activeUser ? "Reconnect OAuth" : "Sign in"}
+              </a>
+            </div>
+
+            {/* Panel Zoom Controls */}
             <div
-              className="inline-flex items-center rounded-lg overflow-hidden font-mono text-[11px]"
-              style={{ background: "#181f2a", border: "1px solid #262f3d" }}
+              className="flex items-center justify-between gap-2 pt-2 text-xs"
+              style={{ borderTop: "1px solid #222936" }}
             >
-              <button
-                type="button"
-                disabled={zoom <= MIN_PANEL_ZOOM}
-                onClick={() => onZoomStep(-5)}
-                className="px-2.5 py-1 hover:bg-white/10 disabled:opacity-40"
+              <span className="text-[11px]" style={{ color: "#8b95a5" }}>
+                Panel Zoom
+              </span>
+              <div
+                className="inline-flex items-center rounded-lg overflow-hidden font-mono text-[11px]"
+                style={{ background: "#181f2a", border: "1px solid #262f3d" }}
               >
-                −
-              </button>
+                <button
+                  type="button"
+                  disabled={zoom <= MIN_PANEL_ZOOM}
+                  onClick={() => onZoomStep(-5)}
+                  className="px-2.5 py-1 hover:bg-white/10 disabled:opacity-40"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={onZoomReset}
+                  className="px-2.5 py-1 font-semibold hover:bg-white/10"
+                  title="Reset to 100% (Ctrl + 0)"
+                >
+                  {zoom}%
+                </button>
+                <button
+                  type="button"
+                  disabled={zoom >= MAX_PANEL_ZOOM}
+                  onClick={() => onZoomStep(5)}
+                  className="px-2.5 py-1 hover:bg-white/10 disabled:opacity-40"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            {/* Refresh & Quick Email Thread Indicator */}
+            <div className="flex items-center justify-between gap-2 pt-1">
               <button
+                id="btn-refresh-all"
                 type="button"
-                onClick={onZoomReset}
-                className="px-2.5 py-1 font-semibold hover:bg-white/10"
-                title="Reset to 100% (Ctrl + 0)"
+                onClick={() => {
+                  onRefreshAll();
+                  setMenuOpen(false);
+                }}
+                className="flex-1 py-1.5 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                style={{ background: "#181f2a", border: "1px solid #262f3d" }}
               >
-                {zoom}%
-              </button>
-              <button
-                type="button"
-                disabled={zoom >= MAX_PANEL_ZOOM}
-                onClick={() => onZoomStep(5)}
-                className="px-2.5 py-1 hover:bg-white/10 disabled:opacity-40"
-              >
-                +
+                <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
+                Refresh Live Data
               </button>
             </div>
-          </div>
 
-          {/* Refresh & Quick Email Thread Indicator */}
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <button
-              id="btn-refresh-all"
-              type="button"
-              onClick={() => {
-                onRefreshAll();
-                setMenuOpen(false);
-              }}
-              className="flex-1 py-1.5 px-2.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-              style={{ background: "#181f2a", border: "1px solid #262f3d" }}
-            >
-              <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
-              Refresh Live Data
-            </button>
+            {liveThreadSubject && (
+              <button
+                type="button"
+                onClick={() => {
+                  onQuickCaptureThread();
+                  setMenuOpen(false);
+                }}
+                className="w-full text-left text-[11px] truncate pt-1 hover:underline"
+                style={{ color: "#66d9a2" }}
+              >
+                📧 Open Thread: {liveThreadSubject}
+              </button>
+            )}
           </div>
-
-          {liveThreadSubject && (
-            <button
-              type="button"
-              onClick={() => {
-                onQuickCaptureThread();
-                setMenuOpen(false);
-              }}
-              className="w-full text-left text-[11px] truncate pt-1 hover:underline"
-              style={{ color: "#66d9a2" }}
-            >
-              📧 Open Thread: {liveThreadSubject}
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Docked Dashboard Quick Switcher: instant 1-click access between Live Inbox, Home, Load Builder & AI */}

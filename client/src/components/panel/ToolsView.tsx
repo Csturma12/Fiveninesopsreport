@@ -161,7 +161,12 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       equipment: {
         ...builderEntry.equipment,
         trailerType,
-        equipmentLength: analysis.needs53Ft ? "53" : "48",
+        equipmentLength:
+          deckType === "double-drop"
+            ? String(cargoLengthFt > analysis.spec.stdDeckLenFt ? cargoLengthFt : analysis.spec.stdDeckLenFt)
+            : analysis.needs53Ft
+            ? "53"
+            : "48",
       },
       specialInstructions: builderEntry.specialInstructions
         ? `${builderEntry.specialInstructions} | ${permitNote}`
