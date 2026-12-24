@@ -2374,7 +2374,8 @@ export function verifyWebhookSecretIfConfigured(
   querySecret?: unknown,
 ): boolean {
   const expected = process.env.TAI_WEBHOOK_SECRET?.trim();
-  if (!expected) return true;
+  // The Amplify address is public, so without a secret nobody may post there.
+  if (!expected) return process.env.OPS_HOST !== "amplify";
   const headerVal = String(headers["x-tai-webhook-secret"] || headers["x-webhook-secret"] || "").trim();
   const authVal = String(headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
   const qVal = typeof querySecret === "string" ? querySecret.trim() : "";
@@ -3734,7 +3735,7 @@ export async function answerGroundedOpsQuestion(
   const sb = store.getSupabase();
 
   // Ensure live data is initialized if Supabase is configured and never synced yet
-  if (store.isSupabaseConfigured && !store.supabaseSyncedOnce) {
+  if (store.isSupabaseConfigured && !store.supabaseConnected) {
     await store.initSupabaseSyncAndRealtime();
   }
 

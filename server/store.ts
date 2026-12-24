@@ -2388,6 +2388,9 @@ class OpsStore {
         }, 30_000);
         this.refreshTimer.unref?.();
       }
+    } else if (!this.supabaseConnected && this.refreshInFlight) {
+      // The first load is still running: wait for it rather than answer with sample data.
+      await this.refreshInFlight;
     }
   }
 

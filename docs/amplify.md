@@ -21,17 +21,27 @@ Then deploy again: values only apply to new deployments. Never put them in this 
 The first three are required: without them the server refuses to start. In Google Cloud, also add
 `<APP_BASE_URL>/auth/google/callback` as an authorized redirect URI of the sign-in client.
 
-## What the app enforces itself (`server/amplify.ts`)
+Do not add `TAI_API_KEY` or `PFD_BASE_URL`: the app ignores them here.
+
+## Before merging
+
+If Amplify's `production` environment tracks `main`, merging starts a deployment there. Add the same values to
+`production` first, with its own `APP_BASE_URL` and redirect URI, or turn that tracking off. Without them it will not start.
+
+## What the app enforces itself
+
+`amplify-start.mjs` turns on the rules in `server/amplify.ts`, whatever is set in the console:
 
 - Staff sign-in is always required.
-- Outside the `production` environment, live TAI writes and the TAI write-back poller are always off.
-- In `production`, both stay off unless `ALLOW_LIVE_TAI_WRITES` or `TAI_WRITEBACK_POLLER_ENABLED` is set to `true`.
+- The app never connects to TAI, and requests to the main dashboard (`/api/pfd`) are refused. Pages that need either show no live data from them.
+- Incoming TAI webhooks are refused unless `TAI_WEBHOOK_SECRET` is set.
 
-The test version reads the live Supabase data.
+It still reads the live Supabase data, which staff who sign in can see.
 
 ## Limits compared with Fly
 
 - The app sleeps when idle, so the first page after a quiet spell is slow and background refreshes stop.
 - Connections end after 60 seconds, so live updates reconnect.
 - Uploads over 6 MB fail, which includes large POD files.
-- Anything kept only in memory, such as panel knowledge rules, can disappear.
+- Amplify can run several copies of the app. Anything kept only in memory, such as mail sent in by the Gmail extension or
+  panel knowledge rules, can disappear or show in one copy and not another, and live updates can be missed until a refresh.

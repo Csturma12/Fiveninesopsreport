@@ -1,32 +1,52 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyAmplifyDefaults } from "../server/amplify";
+// Before tai-push-log: the two import each other, and this is the order the app loads them in.
+import { verifyWebhookSecretIfConfigured } from "../server/tai-service";
+import { applyAmplifyRules } from "../server/amplify";
 import { isAuthEnforced } from "../server/auth";
+import { readPfdGatewayConfig } from "../server/pfd-gateway";
+import { taiApiKey } from "../server/tai-push-log";
 
-const unsafe = { ALLOW_LIVE_TAI_WRITES: "true", TAI_WRITEBACK_POLLER_ENABLED: "true", AUTH_DISABLED: "true" };
+const unsafe = {
+  NODE_ENV: "development",
+  AUTH_DISABLED: "true",
+  ALLOW_LIVE_TAI_WRITES: "true",
+  TAI_WRITEBACK_POLLER_ENABLED: "true",
+  TAI_API_KEY: "test-placeholder",
+  PFD_BASE_URL: "https://dashboard.example.com",
+  PFD_GATEWAY_TOKEN: "x".repeat(64),
+};
 
 test("other hosts are left alone", () => {
   const env: NodeJS.ProcessEnv = { ...unsafe };
-  assert.equal(applyAmplifyDefaults(env), false);
+  assert.equal(applyAmplifyRules(env), false);
   assert.deepEqual(env, unsafe);
 });
 
-test("an Amplify test version requires sign-in and never writes to TAI, whatever is set", () => {
-  for (const name of ["preview", "staging", undefined]) {
-    const env: NodeJS.ProcessEnv = { ...unsafe, NODE_ENV: "development", AMPLIFY_DEPLOYMENT_ID: "d1", AMPLIFY_ENVIRONMENT_NAME: name };
-    applyAmplifyDefaults(env);
-    assert.equal(isAuthEnforced(env), true);
-    assert.equal(env.ALLOW_LIVE_TAI_WRITES, "false");
-    assert.equal(env.TAI_WRITEBACK_POLLER_ENABLED, "false");
-  }
+test("on Amplify sign-in is required and TAI and the dashboard are unreachable, whatever is set", () => {
+  const env: NodeJS.ProcessEnv = { ...unsafe, OPS_HOST: "amplify" };
+  assert.equal(readPfdGatewayConfig(env).ok, true);
+  assert.equal(applyAmplifyRules(env), true);
+  assert.equal(isAuthEnforced(env), true);
+  assert.equal(env.ALLOW_LIVE_TAI_WRITES, "false");
+  assert.equal(env.TAI_WRITEBACK_POLLER_ENABLED, "false");
+  assert.equal(taiApiKey(env), "");
+  assert.equal(readPfdGatewayConfig(env).ok, false);
 });
 
-test("Amplify production requires sign-in and keeps the poller off unless it is turned on", () => {
-  const env: NodeJS.ProcessEnv = { AMPLIFY_DEPLOYMENT_ID: "d1", AMPLIFY_ENVIRONMENT_NAME: "production" };
-  applyAmplifyDefaults(env);
-  assert.equal(isAuthEnforced(env), true);
-  assert.equal(env.TAI_WRITEBACK_POLLER_ENABLED, "false");
-  const on: NodeJS.ProcessEnv = { ...env, TAI_WRITEBACK_POLLER_ENABLED: "true" };
-  applyAmplifyDefaults(on);
-  assert.equal(on.TAI_WRITEBACK_POLLER_ENABLED, "true");
+test("on Amplify TAI webhooks are refused without a configured secret", () => {
+  const saved = { host: process.env.OPS_HOST, secret: process.env.TAI_WEBHOOK_SECRET };
+  try {
+    process.env.OPS_HOST = "amplify";
+    delete process.env.TAI_WEBHOOK_SECRET;
+    assert.equal(verifyWebhookSecretIfConfigured({}), false);
+    process.env.TAI_WEBHOOK_SECRET = "webhook-test-value";
+    assert.equal(verifyWebhookSecretIfConfigured({ "x-tai-webhook-secret": "wrong" }), false);
+    assert.equal(verifyWebhookSecretIfConfigured({ "x-tai-webhook-secret": "webhook-test-value" }), true);
+  } finally {
+    for (const [key, value] of [["OPS_HOST", saved.host], ["TAI_WEBHOOK_SECRET", saved.secret]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

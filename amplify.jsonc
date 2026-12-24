@@ -5,7 +5,9 @@
     "install": "npm ci",
     // Runs `npm run build`, then packages the Express server with the built client.
     // --no-trace: index.ts loads Vite in development, which the dependency trace cannot follow.
-    "build": "npx --yes @aws-amplifygen3/adapter-nodejs@1.0.1 build --no-trace --entrypoint dist/index.js --route /api --route /auth --route /healthz --static-dir dist/public",
+    "build": "npx --yes @aws-amplifygen3/adapter-nodejs@1.0.1 build --no-trace --entrypoint amplify-start.mjs --route /api --route /auth --route /healthz --static-dir dist/public",
     "output_directory": ".amplify"
-  }
+  },
+  // Reloading a page such as /dispatch serves the app instead of a 404.
+  "spa_fallback": "/index.html"
 }
