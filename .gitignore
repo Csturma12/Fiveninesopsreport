@@ -9,3 +9,4 @@ local-data/
 .DS_Store
 coverage/
 .vercel/
+.amplify/
