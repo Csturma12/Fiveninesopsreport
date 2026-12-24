@@ -1173,7 +1173,6 @@ class OpsStore {
   supabaseError: string | null = null;
   lastSyncAt: string | undefined = undefined;
   supabaseSyncedOnce = false;
-  /** The first load. Requests wait for it rather than answer with sample data; once done, waiting costs nothing. */
   private firstSync: Promise<void> | null = null;
   realtimeSubscribed = false;
   refreshTimer: NodeJS.Timeout | null = null;
@@ -2306,6 +2305,11 @@ class OpsStore {
     return this.refreshInFlight;
   }
 
+  /** Done when the first load has finished, or at once if none was started (no Supabase configured). */
+  async waitForFirstSync(): Promise<void> {
+    await this.firstSync;
+  }
+
   async initSupabaseSyncAndRealtime(): Promise<void> {
     const sb = this.getSupabase();
     if (!sb) {
@@ -2391,8 +2395,6 @@ class OpsStore {
         }, 30_000);
         this.refreshTimer.unref?.();
       }
-    } else {
-      await this.firstSync;
     }
   }
 
@@ -2411,7 +2413,6 @@ class OpsStore {
     const sortAsc = String(params.sortDir || "desc").toLowerCase() === "asc";
     const pickupDate = params.pickupDate?.trim();
 
-    await this.firstSync;
     const sb = this.getSupabase();
     if (sb && this.supabaseConnected) {
       const stopDateIds = pickupDate ? this.shipments

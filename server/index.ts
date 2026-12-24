@@ -46,6 +46,10 @@ async function startServer() {
   });
 
   registerAuth(app);
+  // Every data request waits for the first Supabase load, so none is answered with sample data.
+  app.use("/api", (_req, _res, next) => {
+    store.waitForFirstSync().then(() => next(), next);
+  });
   registerApiRoutes(app);
   // /api/pfd/* → Primary Freight Dashboard staff APIs (see server/pfd-gateway.ts)
   registerPfdGateway(app);
