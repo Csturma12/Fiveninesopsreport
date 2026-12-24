@@ -7,7 +7,7 @@ on:
 
 jobs:
   verify:
-    name: Typecheck, Test & Build
+    name: verify # Must match the required check in the "Protect main" ruleset
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
