@@ -1173,6 +1173,8 @@ class OpsStore {
   supabaseError: string | null = null;
   lastSyncAt: string | undefined = undefined;
   supabaseSyncedOnce = false;
+  /** True once a load has run to its end with Supabase connected; supabaseConnected turns true partway through one. */
+  liveDataLoaded = false;
   realtimeSubscribed = false;
   refreshTimer: NodeJS.Timeout | null = null;
   refreshInFlight: Promise<void> | null = null;
@@ -2297,11 +2299,19 @@ class OpsStore {
         this.supabaseError = err instanceof Error ? err.message : String(err);
         console.warn("[store] Supabase hydration error:", this.supabaseError);
       } finally {
+        this.liveDataLoaded = this.supabaseConnected;
         this.refreshInFlight = null;
       }
     })();
 
     return this.refreshInFlight;
+  }
+
+  /** Joins the load in progress, or starts one if none has succeeded yet. False if there is still no live data. */
+  async ensureLiveData(): Promise<boolean> {
+    if (!this.isSupabaseConfigured) return true;
+    if (!this.liveDataLoaded) await this.refreshFromSupabase();
+    return this.liveDataLoaded;
   }
 
   async initSupabaseSyncAndRealtime(): Promise<void> {

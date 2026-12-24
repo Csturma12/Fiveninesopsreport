@@ -250,9 +250,9 @@ export const App: React.FC = () => {
     }
     setAuthGateUrl(null);
     setAuthUnavailableMessage(null);
-    const json = res.ok ? await res.json().catch(() => null) as BootstrapPayload | null : null;
-    if (!json?.mode || !json.kpis || !Array.isArray(json.shipments) || !Array.isArray(json.customers)) {
-      setBootstrapError("Could not load the dashboard data.");
+    const json = await res.json().catch(() => null) as (BootstrapPayload & { message?: string }) | null;
+    if (!res.ok || !json?.mode || !json.kpis || !Array.isArray(json.shipments) || !Array.isArray(json.customers)) {
+      setBootstrapError((!res.ok && json?.message) || "Could not load the dashboard data.");
       return;
     }
     setBootstrapError("");

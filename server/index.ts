@@ -1,10 +1,12 @@
 import "dotenv/config";
+import "./amplify";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertProductionAuthConfig, isAuthEnforced, isProductionEnv, registerAuth } from "./auth";
 import { registerApiRoutes } from "./routes";
 import { registerPfdGateway } from "./pfd-gateway";
+import { requireLiveData } from "./live-data-gate";
 import { store } from "./store";
 import { closeAllSseClients } from "./events";
 import { startTaiWritebackPollerIfEnabled, stopTaiWritebackPoller } from "./tai-writeback-poller";
@@ -45,6 +47,7 @@ async function startServer() {
   });
 
   registerAuth(app);
+  app.use("/api", requireLiveData);
   registerApiRoutes(app);
   // /api/pfd/* → Primary Freight Dashboard staff APIs (see server/pfd-gateway.ts)
   registerPfdGateway(app);
