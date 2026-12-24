@@ -3,6 +3,8 @@ name: Verify & Deploy to Fly (fivenines-ops)
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
