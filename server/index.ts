@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { assertProductionAuthConfig, isAuthEnforced, isProductionEnv, registerAuth } from "./auth";
 import { registerApiRoutes } from "./routes";
 import { registerPfdGateway } from "./pfd-gateway";
+import { requireLiveData } from "./live-data-gate";
 import { store } from "./store";
 import { closeAllSseClients } from "./events";
 import { startTaiWritebackPollerIfEnabled, stopTaiWritebackPoller } from "./tai-writeback-poller";
@@ -46,10 +47,7 @@ async function startServer() {
   });
 
   registerAuth(app);
-  // Every data request waits for the first Supabase load, so none is answered with sample data.
-  app.use("/api", (_req, _res, next) => {
-    store.waitForFirstSync().then(() => next(), next);
-  });
+  app.use("/api", requireLiveData);
   registerApiRoutes(app);
   // /api/pfd/* → Primary Freight Dashboard staff APIs (see server/pfd-gateway.ts)
   registerPfdGateway(app);

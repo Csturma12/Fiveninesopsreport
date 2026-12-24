@@ -2305,9 +2305,12 @@ class OpsStore {
     return this.refreshInFlight;
   }
 
-  /** Done when the first load has finished, or at once if none was started (no Supabase configured). */
-  async waitForFirstSync(): Promise<void> {
+  /** Waits for the first load, and tries again if it failed. False when Supabase is configured but has never loaded. */
+  async ensureLiveData(): Promise<boolean> {
+    if (!this.isSupabaseConfigured) return true;
     await this.firstSync;
+    if (!this.supabaseConnected) await this.refreshFromSupabase();
+    return this.supabaseConnected;
   }
 
   async initSupabaseSyncAndRealtime(): Promise<void> {
