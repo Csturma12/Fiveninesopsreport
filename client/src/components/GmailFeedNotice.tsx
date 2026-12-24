@@ -14,7 +14,7 @@ export const GmailFeedNotice: React.FC<{ feed: GmailFeedHealth | null }> = ({ fe
       style={{ background: "rgba(245,174,57,0.14)", color: "#f5ae39", border: "1px solid rgba(245,174,57,0.45)" }}
     >
       <strong>{feed.message}</strong>
-      {last ? ` Last update: ${last}.` : ""} Check Gmail for anything urgent.
+      {last ? ` Last mail saved: ${last}.` : ""} Check Gmail for anything urgent.
     </div>
   );
 };

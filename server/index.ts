@@ -107,6 +107,10 @@ async function startServer() {
     );
   });
 
+  // Must outlast the load balancer's 120 s idle timeout (infra/aws), or it reuses closed connections and returns 502s.
+  server.keepAliveTimeout = 125_000;
+  server.headersTimeout = 130_000;
+
   let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals) => {
     if (shuttingDown) return;

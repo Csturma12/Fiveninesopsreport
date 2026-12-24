@@ -79,6 +79,9 @@ test("feed health reports live, stalled and unknown", () => {
   const expired = evaluateFeedHealth({ updated_at: "2026-12-22T11:59:00Z", watch_expiration: "2026-12-22T01:00:00Z" }, now);
   assert.equal(expired.status, "stalled");
   assert.equal(evaluateFeedHealth(null, now).status, "unknown");
+  // A batch import moves the "last saved" time but does not make a dead live feed look healthy.
+  const batch = evaluateFeedHealth({ updated_at: "2026-12-21T18:31:00Z", watch_expiration: null }, now, "2026-12-22T11:50:00+00:00");
+  assert.deepEqual([batch.status, batch.lastUpdateAt], ["stalled", "2026-12-22T11:50:00.000Z"]);
 });
 
 test("feed rows match loads, stay out of tender and mismatch counts, and drop hidden customers", async () => {

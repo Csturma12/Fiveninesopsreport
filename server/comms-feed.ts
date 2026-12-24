@@ -11,6 +11,8 @@ export interface CommsFeedRow {
   external_id: string;
   thread_url: string | null;
   received_at: string | null;
+  /** When the row was saved. Batch imports save mail hours after it was received. */
+  created_at?: string | null;
   from_name: string | null;
   from_address: string | null;
   subject: string | null;
@@ -27,10 +29,13 @@ export interface GmailSyncStateRow {
   watch_expiration: string | null;
 }
 
-/** The cursor moves on any mailbox change, so hours without one means mail has probably stopped. */
+/**
+ * The cursor moves on any mailbox change, so hours without one means live delivery has probably stopped.
+ * New rows alone do not prove it works: other jobs also import mail in batches.
+ */
 export const FEED_STALL_MS = 3 * 60 * 60 * 1000;
 const FEED_COLUMNS =
-  "external_id,thread_url,received_at,from_name,from_address,subject,summary,category,priority,shipment_refs,shipments(shipment_id,customer_name)";
+  "external_id,thread_url,received_at,created_at,from_name,from_address,subject,summary,category,priority,shipment_refs,shipments(shipment_id,customer_name)";
 
 /** Gmail shows one thread id as decimal (`thread-f:188…`) or hex (`1a29…`). Return hex for both. */
 export function normalizeGmailThreadId(raw: string | null | undefined): string {
@@ -44,18 +49,22 @@ export function gmailThreadIdFromUrl(url: string | null | undefined): string {
   return match ? normalizeGmailThreadId(match[1]) : "";
 }
 
-export function evaluateFeedHealth(state: GmailSyncStateRow | null, now = Date.now()): GmailFeedHealth {
+export function evaluateFeedHealth(
+  state: GmailSyncStateRow | null,
+  now = Date.now(),
+  lastSavedAt?: string | null,
+): GmailFeedHealth {
   const updated = Date.parse(state?.updated_at || "");
   if (!Number.isFinite(updated)) {
     return { status: "unknown", lastUpdateAt: null, message: "Gmail feed status is not available." };
   }
-  const lastUpdateAt = new Date(updated).toISOString();
+  const lastUpdateAt = new Date(Math.max(updated, Date.parse(lastSavedAt || "") || 0)).toISOString();
   const expires = Date.parse(state?.watch_expiration || "");
   if (Number.isFinite(expires) && expires <= now) {
-    return { status: "stalled", lastUpdateAt, message: "The Gmail connection has expired. New mail may be missing." };
+    return { status: "stalled", lastUpdateAt, message: "Live Gmail updates have expired. New mail may be late or missing." };
   }
   if (now - updated > FEED_STALL_MS) {
-    return { status: "stalled", lastUpdateAt, message: "Gmail has stopped updating. New mail may be missing." };
+    return { status: "stalled", lastUpdateAt, message: "Live Gmail updates have stopped. New mail may be late or missing." };
   }
   return { status: "live", lastUpdateAt, message: "Gmail feed is live." };
 }
@@ -81,8 +90,14 @@ export async function fetchCommsFeed(
   ]);
   if (mail.error) console.warn("[comms-feed] Could not read comms_items:", mail.error.message);
   if (state.error) console.warn("[comms-feed] Could not read gmail_sync_state:", state.error.message);
+  const rows = mail.error ? null : ((mail.data || []) as unknown as CommsFeedRow[]);
+  const lastSavedAt = rows?.reduce((max, r) => (r.created_at && r.created_at > max ? r.created_at : max), "");
   return {
-    rows: mail.error ? null : ((mail.data || []) as unknown as CommsFeedRow[]),
-    health: evaluateFeedHealth(state.error ? null : ((state.data?.[0] as GmailSyncStateRow | undefined) ?? null)),
+    rows,
+    health: evaluateFeedHealth(
+      state.error ? null : ((state.data?.[0] as GmailSyncStateRow | undefined) ?? null),
+      Date.now(),
+      lastSavedAt,
+    ),
   };
 }
