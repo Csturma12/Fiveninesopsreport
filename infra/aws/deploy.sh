@@ -19,13 +19,15 @@ Usage: infra/aws/deploy.sh [options]
 Options:
   --region REGION         AWS region (or set AWS_REGION / AWS_DEFAULT_REGION)
   --stack-name NAME       CloudFormation stack name (default: fivenines-ops)
-  --service-name NAME     App Runner service name (default: fivenines-ops)
+  --service-name NAME     ECS service name (default: fivenines-ops)
   --ecr-repo NAME         ECR repository name (default: fivenines-ops)
   --image-tag TAG         Container image tag (default: git short SHA or UTC timestamp)
-  --bootstrap-only        Create/update only ECR repository and IAM roles (DeployService=false)
+  --bootstrap-only        Create only the ECR repository on a new stack, then stop
   -h, --help              Show this help message
 
 Required environment variables when deploying the service (not --bootstrap-only):
+  APP_BASE_URL                     Public HTTPS URL on your own domain (https://ops.example.com)
+  CERTIFICATE_ARN                  ACM certificate ARN for that hostname, in the same region
   SESSION_SECRET_ARN               Secrets Manager ARN for SESSION_SECRET
   AUTH_PROVIDER                    "google" (default) or "workos"
   When AUTH_PROVIDER=google:
@@ -33,32 +35,30 @@ Required environment variables when deploying the service (not --bootstrap-only)
     GOOGLE_CLIENT_SECRET_ARN       Secrets Manager ARN for GOOGLE_CLIENT_SECRET
   When AUTH_PROVIDER=workos:
     WORKOS_CLIENT_ID               WorkOS client ID
-    APP_BASE_URL                   Public HTTPS base URL (required at boot by WorkOS)
 
 Optional environment variables:
-  APP_BASE_URL                     Public HTTPS URL (recommended for Google OAuth callbacks)
   SUPABASE_URL                     Supabase project HTTPS URL
   SUPABASE_SERVICE_ROLE_KEY_ARN    Secrets Manager ARN for SUPABASE_SERVICE_ROLE_KEY
   WORKOS_API_KEY_ARN               Secrets Manager ARN for WORKOS_API_KEY
   TAI_WEBHOOK_SECRET_ARN           Secrets Manager ARN for TAI_WEBHOOK_SECRET (recommended)
   PFD_GATEWAY_TOKEN_ARN            Secrets Manager ARN for PFD_GATEWAY_TOKEN
+  GOOGLE_MAPS_API_KEY_ARN          Secrets Manager ARN for GOOGLE_MAPS_API_KEY (addresses, road miles)
+  OPENAI_API_KEY_ARN               Secrets Manager ARN for OPENAI_API_KEY
+  GEMINI_API_KEY_ARN               Secrets Manager ARN for GEMINI_API_KEY
   PFD_BASE_URL                     Primary Freight Dashboard HTTPS URL
   PFD_GATEWAY_TIMEOUT_MS           Gateway timeout in ms (default: 60000)
   GMAIL_FREIGHT_TOOLKIT_OAUTH_CLIENT_IDS
   ALLOWED_STAFF_EMAILS
   TAI_BASE_URL
   ALLOW_LIVE_TAI_WRITES            "true" or "false" (default: "false")
-  TAI_WRITEBACK_ENABLED            "true" or "false" (default: "true")
-  BILLING_TAI_WRITE_ENABLED        "true" or "false" (default: "true")
+  TAI_WRITEBACK_ENABLED            "true" or "false" (default: "false")
+  BILLING_TAI_WRITE_ENABLED        "true" or "false" (default: "false")
   TAI_ADDRESS_BOOK_SAVE_ENABLED    "true" or "false" (default: "false")
-  TAI_WRITEBACK_POLLER_ENABLED     "true" or "false" (default: "true")
+  TAI_WRITEBACK_POLLER_ENABLED     "true" or "false" (default: "false")
   TAI_WRITEBACK_POLLER_SCOPE       "own" or "all" (default: "own")
   TEE_WEBHOOK_URL
-  APP_RUNNER_CPU                   Default: 512
-  APP_RUNNER_MEMORY                Default: 1024
-  MIN_INSTANCES                    Default: 1
-  MAX_INSTANCES                    Default: 3
-  MAX_CONCURRENCY                  Default: 100
+  TASK_CPU                         Default: 512
+  TASK_MEMORY                      Default: 1024
 EOF
 }
 
@@ -147,6 +147,8 @@ fi
 AUTH_PROVIDER="${AUTH_PROVIDER:-google}"
 if [[ "${BOOTSTRAP_ONLY}" != "true" ]]; then
   missing=()
+  [[ -n "${APP_BASE_URL:-}" ]] || missing+=("APP_BASE_URL")
+  [[ -n "${CERTIFICATE_ARN:-}" ]] || missing+=("CERTIFICATE_ARN")
   [[ -n "${SESSION_SECRET_ARN:-}" ]] || missing+=("SESSION_SECRET_ARN")
   case "${AUTH_PROVIDER}" in
     google)
@@ -155,7 +157,6 @@ if [[ "${BOOTSTRAP_ONLY}" != "true" ]]; then
       ;;
     workos)
       [[ -n "${WORKOS_CLIENT_ID:-}" ]] || missing+=("WORKOS_CLIENT_ID")
-      [[ -n "${APP_BASE_URL:-}" ]] || missing+=("APP_BASE_URL")
       ;;
     *)
       echo "Error: AUTH_PROVIDER must be 'google' or 'workos' (got '${AUTH_PROVIDER}')." >&2
@@ -165,7 +166,7 @@ if [[ "${BOOTSTRAP_ONLY}" != "true" ]]; then
 
   if [[ ${#missing[@]} -gt 0 ]]; then
     echo "Error: Missing required deployment env var(s): ${missing[*]}" >&2
-    echo "Run with --bootstrap-only first if you only want to create ECR + IAM roles." >&2
+    echo "Run with --bootstrap-only first if you only want to create the ECR repository." >&2
     exit 1
   fi
 fi
@@ -178,7 +179,7 @@ add_param_if_set() {
   fi
 }
 
-echo "Step 1/4: Ensuring ECR repository and IAM roles exist in stack '${STACK_NAME}' (${AWS_REGION})..."
+echo "Step 1/4: Ensuring the ECR repository exists in stack '${STACK_NAME}' (${AWS_REGION})..."
 if ! aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" >/dev/null 2>&1; then
   aws cloudformation deploy \
     --region "${AWS_REGION}" \
@@ -190,18 +191,8 @@ if ! aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "$
       "DeployService=false" \
       "ServiceName=${SERVICE_NAME}" \
       "EcrRepositoryName=${ECR_REPO_NAME}"
-elif [[ "${BOOTSTRAP_ONLY}" == "true" ]]; then
-  aws cloudformation deploy \
-    --region "${AWS_REGION}" \
-    --stack-name "${STACK_NAME}" \
-    --template-file "${TEMPLATE_FILE}" \
-    --capabilities CAPABILITY_IAM \
-    --no-fail-on-empty-changeset \
-    --parameter-overrides \
-      "DeployService=false" \
-      "ServiceName=${SERVICE_NAME}" \
-      "EcrRepositoryName=${ECR_REPO_NAME}"
 fi
+# An existing stack is left alone here: redeploying it with DeployService=false would delete the running service.
 
 ECR_REPO_URI="$(aws cloudformation describe-stacks \
   --region "${AWS_REGION}" \
@@ -228,7 +219,7 @@ echo "Step 3/4: Building linux/amd64 image and pushing ${IMAGE_URI}..."
 docker build --platform linux/amd64 -t "${IMAGE_URI}" -f "${REPO_ROOT}/Dockerfile" "${REPO_ROOT}"
 docker push "${IMAGE_URI}"
 
-echo "Step 4/4: Deploying App Runner stack '${STACK_NAME}' with image tag '${IMAGE_TAG}'..."
+echo "Step 4/4: Deploying ECS stack '${STACK_NAME}' with image tag '${IMAGE_TAG}'..."
 CF_PARAMS=(
   "DeployService=true"
   "ServiceName=${SERVICE_NAME}"
@@ -237,12 +228,10 @@ CF_PARAMS=(
   "AuthProvider=${AUTH_PROVIDER}"
 )
 
-add_param_if_set "Cpu" "${APP_RUNNER_CPU:-}"
-add_param_if_set "Memory" "${APP_RUNNER_MEMORY:-}"
-add_param_if_set "MinInstances" "${MIN_INSTANCES:-}"
-add_param_if_set "MaxInstances" "${MAX_INSTANCES:-}"
-add_param_if_set "MaxConcurrency" "${MAX_CONCURRENCY:-}"
+add_param_if_set "Cpu" "${TASK_CPU:-}"
+add_param_if_set "Memory" "${TASK_MEMORY:-}"
 add_param_if_set "AppBaseUrl" "${APP_BASE_URL:-}"
+add_param_if_set "CertificateArn" "${CERTIFICATE_ARN:-}"
 add_param_if_set "GoogleClientId" "${GOOGLE_CLIENT_ID:-}"
 add_param_if_set "WorkosClientId" "${WORKOS_CLIENT_ID:-}"
 add_param_if_set "GmailFreightToolkitOauthClientIds" "${GMAIL_FREIGHT_TOOLKIT_OAUTH_CLIENT_IDS:-}"
@@ -264,6 +253,9 @@ add_param_if_set "GoogleClientSecretArn" "${GOOGLE_CLIENT_SECRET_ARN:-}"
 add_param_if_set "WorkosApiKeySecretArn" "${WORKOS_API_KEY_ARN:-}"
 add_param_if_set "TaiWebhookSecretArn" "${TAI_WEBHOOK_SECRET_ARN:-}"
 add_param_if_set "PfdGatewayTokenSecretArn" "${PFD_GATEWAY_TOKEN_ARN:-}"
+add_param_if_set "GoogleMapsApiKeySecretArn" "${GOOGLE_MAPS_API_KEY_ARN:-}"
+add_param_if_set "OpenAiApiKeySecretArn" "${OPENAI_API_KEY_ARN:-}"
+add_param_if_set "GeminiApiKeySecretArn" "${GEMINI_API_KEY_ARN:-}"
 
 aws cloudformation deploy \
   --region "${AWS_REGION}" \
@@ -273,26 +265,26 @@ aws cloudformation deploy \
   --no-fail-on-empty-changeset \
   --parameter-overrides "${CF_PARAMS[@]}"
 
-SERVICE_URL="$(aws cloudformation describe-stacks \
-  --region "${AWS_REGION}" \
-  --stack-name "${STACK_NAME}" \
-  --query "Stacks[0].Outputs[?OutputKey=='ServiceUrl'].OutputValue" \
-  --output text)"
+stack_output() {
+  aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" \
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+}
+SERVICE_URL="$(stack_output ServiceUrl)"
+LB_DNS="$(stack_output LoadBalancerDnsName)"
 
 cat <<EOF
 
-Deployment complete!
-  Stack:      ${STACK_NAME}
-  Region:     ${AWS_REGION}
-  Image:      ${IMAGE_URI}
-  ServiceURL: ${SERVICE_URL}
+Deployment complete.
+  Stack:         ${STACK_NAME} (${AWS_REGION})
+  Image:         ${IMAGE_URI}
+  App URL:       ${SERVICE_URL}
+  Load balancer: ${LB_DNS}
 
-Post-deploy checklist:
-  1. Verify health check: curl -fsS "${SERVICE_URL}/healthz"
-  2. Set APP_BASE_URL="${SERVICE_URL}" (or your custom domain) and redeploy if it was blank on first deploy.
-  3. Update OAuth redirect URIs:
+Next steps:
+  1. First deploy only: point the app hostname at ${LB_DNS} (CNAME, or a Route 53 alias).
+  2. Check it: curl -fsS "${SERVICE_URL}/healthz"
+  3. Add the sign-in redirect URI:
      - Google: ${SERVICE_URL}/auth/google/callback
      - WorkOS: ${SERVICE_URL}/auth/workos/callback
-  4. Update gmail-extension/ URLs (manifest.json, background.js, sidepanel.html, sidepanel.js) if switching from Fly.io.
-  5. Confirm TAI_WEBHOOK_SECRET is configured in Secrets Manager and passed via TAI_WEBHOOK_SECRET_ARN.
+  4. The Gmail extension and TAI webhooks still point at Fly. See infra/aws/README.md before moving them.
 EOF
