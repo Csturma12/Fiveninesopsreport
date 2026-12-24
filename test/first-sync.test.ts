@@ -26,7 +26,7 @@ after(() => {
   server.close();
   store.refreshFromSupabase = original;
   store.supabaseConnected = false;
-  if (store.refreshTimer) clearInterval(store.refreshTimer);
+  store.liveDataLoaded = false;
   if (saved.url === undefined) delete process.env.SUPABASE_URL; else process.env.SUPABASE_URL = saved.url;
   if (saved.key === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = saved.key;
 });
@@ -41,23 +41,22 @@ test("a failed load gives an error instead of sample data, and the next request 
   for (const path of ["pfd/loads", "gmail-panel/session", "webhooks/tai", "webhooks/tai/shipment", "webhooks/tai/invoice"]) {
     assert.equal(await status(`/api/${path}`), 200, path);
   }
-  store.refreshFromSupabase = async () => { store.supabaseConnected = true; };
+  store.refreshFromSupabase = async () => { store.liveDataLoaded = true; };
   assert.equal(await status("/api/bootstrap"), 200);
 });
 
-test("requests made during the first load wait until all of it has finished", async () => {
-  const channel = { on: () => channel, subscribe: () => channel };
-  store.getSupabase = () => ({ channel: () => channel }) as never;
+test("requests made during a load, a retry included, wait until all of it has finished", async () => {
+  store.liveDataLoaded = false;
   let finish = () => {};
-  store.refreshFromSupabase = () => new Promise<void>((resolve) => { finish = resolve; });
-  const first = store.initSupabaseSyncAndRealtime();
-  // The store counts as connected before the first load has filled everything in.
+  const load = new Promise<void>((resolve) => { finish = resolve; });
+  store.refreshFromSupabase = () => load;
+  // The store counts as connected before the load has filled everything in.
   store.supabaseConnected = true;
   let answered = false;
   const request = status("/api/inbox").then((code) => { answered = true; return code; });
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(answered, false);
+  store.liveDataLoaded = true;
   finish();
-  await first;
   assert.equal(await request, 200);
 });

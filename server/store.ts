@@ -1173,7 +1173,8 @@ class OpsStore {
   supabaseError: string | null = null;
   lastSyncAt: string | undefined = undefined;
   supabaseSyncedOnce = false;
-  private firstSync: Promise<void> | null = null;
+  /** True once a load has run to its end with Supabase connected; supabaseConnected turns true partway through one. */
+  liveDataLoaded = false;
   realtimeSubscribed = false;
   refreshTimer: NodeJS.Timeout | null = null;
   refreshInFlight: Promise<void> | null = null;
@@ -2298,6 +2299,7 @@ class OpsStore {
         this.supabaseError = err instanceof Error ? err.message : String(err);
         console.warn("[store] Supabase hydration error:", this.supabaseError);
       } finally {
+        this.liveDataLoaded = this.supabaseConnected;
         this.refreshInFlight = null;
       }
     })();
@@ -2305,12 +2307,11 @@ class OpsStore {
     return this.refreshInFlight;
   }
 
-  /** Waits for the first load, and tries again if it failed. False when Supabase is configured but has never loaded. */
+  /** Joins the load in progress, or starts one if none has succeeded yet. False if there is still no live data. */
   async ensureLiveData(): Promise<boolean> {
     if (!this.isSupabaseConfigured) return true;
-    await this.firstSync;
-    if (!this.supabaseConnected) await this.refreshFromSupabase();
-    return this.supabaseConnected;
+    if (!this.liveDataLoaded) await this.refreshFromSupabase();
+    return this.liveDataLoaded;
   }
 
   async initSupabaseSyncAndRealtime(): Promise<void> {
@@ -2321,8 +2322,7 @@ class OpsStore {
     }
     if (!this.supabaseSyncedOnce) {
       this.supabaseSyncedOnce = true;
-      this.firstSync = this.refreshFromSupabase();
-      await this.firstSync;
+      await this.refreshFromSupabase();
 
       // Subscribe to Supabase Realtime for instant cross-app updates
       sb.channel("fivenines-live-sync")
