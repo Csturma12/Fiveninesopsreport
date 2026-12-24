@@ -2103,8 +2103,11 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       return;
     }
 
-    // Feed mail is only a preview, so nothing extracted from it may reach TAI without reviewed values.
-    if (item.diffType === "general_email" && item.loadId !== "NEW" && !hasExplicitOverrides) {
+    // Feed mail is only a preview, so on a matched load only values the person submitted may be used.
+    const isPreview = item.source === "gmail_push";
+    const submittedValue = [bodyObj.po, bodyObj.customerPO, bodyObj.sellRate, bodyObj.buyRate, bodyObj.note, bodyObj.operationalNote]
+      .some((v) => String(v ?? "").trim() !== "");
+    if (isPreview && item.loadId !== "NEW" && !submittedValue) {
       res.status(409).json({
         ok: false,
         action: "review_required",
@@ -2136,9 +2139,13 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       return;
     }
 
-    const poOverride = String(bodyObj.po ?? bodyObj.customerPO ?? item.extractedFields?.customerPO ?? item.extractedPo ?? "").trim();
+    const poOverride = String(
+      bodyObj.po ?? bodyObj.customerPO ?? (isPreview ? "" : item.extractedFields?.customerPO ?? item.extractedPo ?? ""),
+    ).trim();
     const noteOverride = String(
-      bodyObj.operationalNote ?? bodyObj.note ?? item.operationalNote ?? item.extractedFields?.notes ?? "",
+      bodyObj.operationalNote ??
+        bodyObj.note ??
+        (isPreview ? "" : item.operationalNote ?? item.extractedFields?.notes ?? ""),
     ).trim();
 
     if (hasExplicitOverrides && item.loadId !== "NEW") {

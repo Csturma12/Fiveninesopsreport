@@ -56,7 +56,7 @@ export function evaluateFeedHealth(
 ): GmailFeedHealth {
   const updated = Date.parse(state?.updated_at || "");
   if (!Number.isFinite(updated)) {
-    return { status: "unknown", lastUpdateAt: null, message: "Gmail feed status is not available." };
+    return { status: "unknown", lastUpdateAt: null, message: "Could not check the Gmail feed. This list may be out of date." };
   }
   const lastUpdateAt = new Date(Math.max(updated, Date.parse(lastSavedAt || "") || 0)).toISOString();
   const expires = Date.parse(state?.watch_expiration || "");
