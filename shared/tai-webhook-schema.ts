@@ -92,7 +92,7 @@ export interface CrucialEmailItem {
   senderName?: string;
   received: string;
   loadId: string; // 'NEW' for unbooked tenders
-  diffType: "new_tender" | "missing_po" | "rate_mismatch" | "missing_pod";
+  diffType: "new_tender" | "missing_po" | "rate_mismatch" | "missing_pod" | "general_email";
   diffLabel: string;
   diffValue: string;
   ctaLabel: string;
@@ -101,7 +101,8 @@ export interface CrucialEmailItem {
   threadId?: string;
   messageId?: string;
   unread?: boolean;
-  source?: "extension" | "ap_inbox" | "intake_draft" | "seed";
+  /** "gmail_push" rows come from the Pub/Sub feed and hold a preview, not the full body. */
+  source?: "extension" | "ap_inbox" | "intake_draft" | "seed" | "gmail_push";
   permalink?: string;
   containerNumber?: string;
   operationalNote?: string;
@@ -112,6 +113,12 @@ export interface CrucialEmailItem {
   extractedFields?: ExtractedEmailFields;
   attachments?: Array<{ filename?: string; mimeType?: string }>;
   applied?: boolean;
+}
+
+export interface GmailFeedHealth {
+  status: "live" | "stalled" | "unknown";
+  lastUpdateAt: string | null;
+  message: string;
 }
 
 export interface SavedFacility {

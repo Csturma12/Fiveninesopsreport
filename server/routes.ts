@@ -13,6 +13,7 @@ import { stateForZip } from "../shared/us-zip-ranges";
 import { addSseClient, broadcastOpsEvent } from "./events";
 import { getStaffGmailAccessToken, resolveSessionSecret } from "./auth";
 import { searchFacilityAndMapsCandidates } from "./facility-search";
+import { getPlaceAddress, lookupGoogleRoadMiles, suggestAddresses } from "./google-maps";
 import { isPfdGatewayConfigured } from "./pfd-gateway";
 import { store, type IngestEmailInput } from "./store";
 import { registerPodUploadRoute } from "./tai-pod-routes";
@@ -586,6 +587,8 @@ function estimateHistoricalLaneRates(raw: Record<string, unknown>) {
     linehaulPerMile,
     allInPerMile,
     estMiles,
+    milesSource:
+      requestedMiles > 0 ? ("entered" as const) : milesSamples.length > 0 ? ("history" as const) : ("default" as const),
     ...(fscResult && fscResult.ok ? { fsc: fscResult } : {}),
     recentMatches,
   };
@@ -667,6 +670,7 @@ export interface RegisterApiRoutesOptions {
   helperOptions?: Partial<DirectTaiHelperOptions>;
   aiOptions?: GroundedAiOptions;
   gmailFetchImpl?: typeof fetch;
+  mapsFetchImpl?: typeof fetch;
 }
 
 interface GmailApiPart {
@@ -900,6 +904,32 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
 
   app.get("/api/facilities/search", handleFacilitySearch);
   app.post("/api/facilities/search", handleFacilitySearch);
+
+  // Address suggestions while typing: saved facilities first, then Google Places.
+  const mapsDeps = (req: Request) => ({
+    apiKey: env.GOOGLE_MAPS_API_KEY ?? "",
+    fetchImpl: options.mapsFetchImpl,
+    sessionToken: typeof req.query.session === "string" ? req.query.session : undefined,
+  });
+
+  app.get("/api/addresses/suggest", async (req: Request, res: Response) => {
+    const query = typeof req.query.q === "string" ? req.query.q : "";
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...(await suggestAddresses(query, store.facilities, mapsDeps(req))) });
+  });
+
+  app.get("/api/addresses/place/:id", async (req: Request, res: Response) => {
+    try {
+      const place = await getPlaceAddress(String(req.params.id || ""), mapsDeps(req));
+      if (!place) {
+        res.status(404).json({ ok: false, message: "Address not found." });
+        return;
+      }
+      res.json({ ok: true, place });
+    } catch {
+      res.status(502).json({ ok: false, message: "Google Maps did not answer. Type the address instead." });
+    }
+  });
 
   app.post("/api/facilities/save", async (req: Request, res: Response) => {
     const actor = req.staffUser?.email || "fivenines-ops";
@@ -1183,9 +1213,31 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
   });
 
   // Historical Lane Pricing Estimator (useDatLane: false hardcoded — ZERO DAT calls)
-  const handleRateEstimate = (req: Request, res: Response) => {
+  const handleRateEstimate = async (req: Request, res: Response) => {
     const bodyObj = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
     const out = estimateHistoricalLaneRates(bodyObj);
+    // Miles someone typed win. Otherwise use Google road miles, and keep the history estimate if Google can't answer.
+    if (out.ok && out.milesSource !== "entered") {
+      const text = (...keys: string[]) => keys.map((k) => String(bodyObj[k] ?? "").trim()).find(Boolean) ?? "";
+      const road = await lookupGoogleRoadMiles(
+        {
+          fromCity: text("originCity", "fromCity"),
+          fromState: text("originState", "fromState"),
+          fromZip: text("originZip", "fromZip"),
+          toCity: text("destCity", "toCity"),
+          toState: text("destState", "toState"),
+          toZip: text("destZip", "toZip"),
+        },
+        { apiKey: env.GOOGLE_MAPS_API_KEY ?? "", fetchImpl: options.mapsFetchImpl },
+      );
+      if (road.miles !== null) {
+        const routed = estimateHistoricalLaneRates({ ...bodyObj, mileage: road.miles });
+        if (routed.ok) {
+          res.json({ ...routed, milesSource: "google" });
+          return;
+        }
+      }
+    }
     res.status(out.status).json(out);
   };
   app.post("/api/rates/estimate", handleRateEstimate);
@@ -1364,6 +1416,7 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
       items,
       count: items.length,
       unreadCount: items.filter((i) => i.unread).length,
+      feed: store.gmailFeed,
     });
   });
 
@@ -2046,6 +2099,16 @@ export function registerApiRoutes(app: Express, options: RegisterApiRoutesOption
         action: "pod_upload_required",
         shipment: s,
         message: `POD not uploaded: download the attachment from Gmail and use "Upload POD" on Load #${item.loadId} (POST /api/loads/${item.loadId}/pod). Only a TAI read-back marks it verified.`,
+      });
+      return;
+    }
+
+    // Feed mail is only a preview, so nothing extracted from it may reach TAI without reviewed values.
+    if (item.diffType === "general_email" && item.loadId !== "NEW" && !hasExplicitOverrides) {
+      res.status(409).json({
+        ok: false,
+        action: "review_required",
+        message: `Open this email and review it before updating Load #${item.loadId}.`,
       });
       return;
     }

@@ -55,6 +55,7 @@ async function startServer() {
   // Hydrate Supabase & Realtime in background on startup, and start poller if enabled
   store.initSupabaseSyncAndRealtime().catch(() => {});
   startTaiWritebackPollerIfEnabled();
+  store.startCommsFeedPolling();
 
   const isProd = process.env.NODE_ENV === "production";
   if (!isProd) {
@@ -112,6 +113,7 @@ async function startServer() {
     shuttingDown = true;
     console.log(`[FiveNines Ops v2] Received ${signal}, shutting down gracefully...`);
     stopTaiWritebackPoller();
+    store.stopCommsFeedPolling();
     closeAllSseClients();
     const forceTimer = setTimeout(() => {
       console.error("[FiveNines Ops v2] Forced shutdown after 10s timeout.");

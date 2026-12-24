@@ -18,12 +18,20 @@ import type {
   CrucialEmailItem,
   CustomerOption,
   ExtractedEmailFields,
+  GmailFeedHealth,
   OpsKpis,
   OpsShipment,
   SavedFacility,
   WebhookEventLog,
 } from "../shared/tai-webhook-schema";
 import { deriveRateconStatus, extractDateShort, isHiddenCustomer, mapTaiStatusToStage } from "../shared/tai-webhook-schema";
+import {
+  evaluateFeedHealth,
+  fetchCommsFeed,
+  gmailThreadIdFromUrl,
+  normalizeGmailThreadId,
+  type CommsFeedRow,
+} from "./comms-feed";
 import { broadcastOpsEvent } from "./events";
 import { pollerConfigStatus } from "./tai-writeback-poller";
 
@@ -1490,21 +1498,186 @@ class OpsStore {
   }
 
   private remoteInboxEmails: CrucialEmailItem[] = [];
+  private commsEmails: CrucialEmailItem[] = [];
+  /** Thread id -> when it was dismissed. A newer message in the thread shows again. */
+  private dismissedThreads = new Map<string, number>();
+  private commsSyncInFlight: Promise<void> | null = null;
+  private commsFeedTimer: NodeJS.Timeout | null = null;
+  gmailFeed: GmailFeedHealth = evaluateFeedHealth(null);
+
+  private matchFeedRowToLoad(row: CommsFeedRow, text: string): string {
+    const linked = String(row.shipments?.shipment_id ?? "").trim();
+    if (linked) return linked;
+    const refs = (row.shipment_refs || []).map((r) => String(r).trim().toLowerCase()).filter((r) => r.length >= 5);
+    const containers = extractContainerNumbers(`${text} ${refs.join(" ")}`);
+    const hit =
+      this.shipments.find((s) => refs.includes(s.id)) ||
+      this.shipments.find(
+        (s) => s.containerNumber && containers.some((c) => sameContainerNumber(s.containerNumber!, c)),
+      ) ||
+      this.shipments.find(
+        (s) => (s.po && refs.includes(s.po.toLowerCase())) || (s.bol && refs.includes(s.bol.toLowerCase())),
+      );
+    return hit?.id ?? "NEW";
+  }
+
+  private buildCommsEmail(row: CommsFeedRow): CrucialEmailItem | null {
+    const subject = String(row.subject || "").trim() || "(No subject)";
+    const from = String(row.from_address || "").trim();
+    const preview = String(row.summary || "").trim();
+    if (
+      /notifications@github\.com|noreply@github\.com/i.test(from) ||
+      [subject, from, row.shipments?.customer_name || ""].some((v) => isHiddenCustomer(v))
+    ) {
+      return null;
+    }
+    const text = `${subject}\n${preview}`;
+    const loadId = this.matchFeedRowToLoad(row, text);
+    const threadId = gmailThreadIdFromUrl(row.thread_url);
+    const containerNumber = extractContainerNumbers(text)[0];
+    const isPod = loadId !== "NEW" && row.category === "paperwork" && /\bpod\b|proof\s+of\s+delivery/i.test(subject);
+    const isTender = loadId === "NEW" && row.category === "quote_request";
+    const kind = String(row.category || "other").replace(/_/g, " ");
+    const received = Date.parse(row.received_at || "");
+    return {
+      id: `gmail-${row.external_id}`,
+      category: isPod ? "pod" : isTender ? "tenders" : "diffs",
+      source: "gmail_push",
+      subject,
+      from,
+      ...(row.from_name?.trim() ? { senderName: row.from_name.trim() } : {}),
+      received: Number.isFinite(received) ? new Date(received).toISOString() : "Recent",
+      loadId,
+      diffType: isPod ? "missing_pod" : isTender ? "new_tender" : "general_email",
+      diffLabel: isPod
+        ? "POD email received"
+        : isTender
+        ? "Quote request"
+        : `Gmail · ${kind}${loadId === "NEW" ? "" : ` · Load #${loadId}`}`,
+      diffValue: loadId === "NEW" ? "Review" : `#${loadId}`,
+      ctaLabel: isPod ? "Upload POD & Verify Read-Back" : isTender ? "Extract to Compact Builder" : "Review Email",
+      body: preview.slice(0, 240),
+      ...(threadId ? { threadId } : {}),
+      messageId: row.external_id,
+      ...(containerNumber ? { containerNumber } : {}),
+      permalink: buildValidGmailPermalink({
+        permalink: row.thread_url,
+        threadId,
+        messageId: row.external_id,
+        loadId,
+        subject,
+      }),
+      extractedFields: this.buildExtractedEmailFields({ subject, sender: from, bodyText: preview }),
+    };
+  }
+
+  private async loadCommsFeed(sb: SupabaseClient): Promise<void> {
+    const { rows, health } = await fetchCommsFeed(sb);
+    // When the mail itself cannot be read, a healthy cursor says nothing useful.
+    this.gmailFeed = rows ? health : evaluateFeedHealth(null);
+    if (!rows) return;
+    const applied = new Set(this.commsEmails.filter((e) => e.applied).map((e) => e.id));
+    this.commsEmails = rows.flatMap((row) => {
+      const item = this.buildCommsEmail(row);
+      return item ? [applied.has(item.id) ? { ...item, applied: true } : item] : [];
+    });
+  }
+
+  /** Ensure any numeric loadId referenced by inbox emails is hydrated in memory. */
+  private async hydrateReferencedShipments(sb: SupabaseClient): Promise<void> {
+    const loadedIds = new Set(this.shipments.map((s) => s.id));
+    const missingIds = Array.from(
+      new Set(
+        this.crucialEmails
+          .map((m) => m.loadId)
+          .filter((id) => /^\d+$/.test(id) && !loadedIds.has(id) && !this.deletedShipmentIds.has(id)),
+      ),
+    );
+    if (missingIds.length > 0) {
+      const { data: missingRows } = await sb
+        .from("shipments")
+        .select(SHIPMENT_SELECT_COLS)
+        .in("shipment_id", missingIds);
+      if (Array.isArray(missingRows)) {
+        for (const mr of missingRows as Record<string, unknown>[]) {
+          const id = String(mr.shipment_id || "");
+          if (id && !loadedIds.has(id)) {
+            this.shipments.push(mapSupabaseShipmentRow(mr, undefined, this.facilities));
+            loadedIds.add(id);
+          }
+        }
+      }
+    }
+  }
+
+  /** Pull the latest Pub/Sub mail and tell open browsers when something changed. */
+  async syncCommsFeed(client?: SupabaseClient): Promise<void> {
+    const sb = client ?? this.getSupabase();
+    if (!sb || !this.supabaseConnected) return;
+    if (this.commsSyncInFlight) return this.commsSyncInFlight;
+    this.commsSyncInFlight = (async () => {
+      const snapshot = () => JSON.stringify([this.gmailFeed.status, this.commsEmails.map((e) => [e.id, e.loadId])]);
+      const before = snapshot();
+      try {
+        await this.loadCommsFeed(sb);
+      } catch (err) {
+        this.gmailFeed = evaluateFeedHealth(null);
+        console.warn("[comms-feed] Sync failed:", err instanceof Error ? err.message : String(err));
+      }
+      this.rebuildMergedInbox();
+      const changed = snapshot() !== before;
+      if (changed) await this.hydrateReferencedShipments(sb).catch(() => {});
+      if (changed) broadcastOpsEvent("inbox_updated", { count: this.crucialEmails.length });
+    })().finally(() => {
+      this.commsSyncInFlight = null;
+    });
+    return this.commsSyncInFlight;
+  }
+
+  startCommsFeedPolling(intervalMs = 45_000): void {
+    if (this.commsFeedTimer || !this.isSupabaseConfigured) return;
+    this.commsFeedTimer = setInterval(() => void this.syncCommsFeed(), intervalMs);
+    this.commsFeedTimer.unref();
+  }
+
+  stopCommsFeedPolling(): void {
+    if (this.commsFeedTimer) clearInterval(this.commsFeedTimer);
+    this.commsFeedTimer = null;
+  }
 
   private rebuildMergedInbox(): void {
-    if (!this.supabaseConnected && this.remoteInboxEmails.length === 0 && this.extensionEmails.length === 0) {
+    if (
+      !this.supabaseConnected &&
+      this.remoteInboxEmails.length === 0 &&
+      this.extensionEmails.length === 0 &&
+      this.commsEmails.length === 0
+    ) {
       this.crucialEmails = this.crucialEmails.filter((e) => !this.dismissedEmailIds.has(e.id));
       return;
     }
     const baseList = this.supabaseConnected ? this.remoteInboxEmails : [...this.remoteInboxEmails, ...SEEDED_EMAILS];
     const seen = new Set<string>();
     const merged: CrucialEmailItem[] = [];
-    for (const item of [...this.extensionEmails, ...baseList]) {
+    // Order decides duplicates: extension and AP rows carry the full body, feed rows only a preview.
+    for (const item of [...this.extensionEmails, ...baseList, ...this.commsEmails]) {
       if (this.dismissedEmailIds.has(item.id)) continue;
-      const key = item.threadId || `${item.from.toLowerCase()}:${item.subject.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      const threadId = normalizeGmailThreadId(item.threadId);
+      if (item.source === "gmail_push") {
+        const dismissedAt = this.dismissedThreads.get(threadId);
+        if (dismissedAt !== undefined && !(Date.parse(item.received) > dismissedAt)) continue;
+      }
+      const keys = [
+        threadId || `${item.from.toLowerCase()}:${item.subject.toLowerCase()}`,
+        ...(item.messageId ? [`msg:${normalizeGmailThreadId(item.messageId)}`] : []),
+      ];
+      if (keys.some((k) => seen.has(k))) continue;
+      keys.forEach((k) => seen.add(k));
       merged.push(item);
+    }
+    if (this.commsEmails.length > 0) {
+      // Extension captures stay on top; everything else is newest first. Undated rows keep their place at the front.
+      const time = (e: CrucialEmailItem) => (e.source === "extension" ? Infinity : Date.parse(e.received) || Infinity);
+      merged.sort((a, b) => (time(a) === time(b) ? 0 : time(b) - time(a)));
     }
     this.crucialEmails = merged;
   }
@@ -2066,36 +2239,17 @@ class OpsStore {
         }
 
         this.remoteInboxEmails = builtRemoteEmails;
+        await this.loadCommsFeed(sb).catch((err) => {
+          this.gmailFeed = evaluateFeedHealth(null);
+          console.warn("[comms-feed] Load failed:", err instanceof Error ? err.message : String(err));
+        });
         this.supabaseConnected = true;
         this.supabaseError = null;
         this.lastSyncAt = new Date().toISOString();
 
         this.rebuildMergedInbox();
 
-        // Ensure any numeric loadId referenced by inbox emails is hydrated in memory
-        const loadedIds = new Set(this.shipments.map((s) => s.id));
-        const missingIds = Array.from(
-          new Set(
-            this.crucialEmails
-              .map((m) => m.loadId)
-              .filter((id) => /^\d+$/.test(id) && !loadedIds.has(id) && !this.deletedShipmentIds.has(id)),
-          ),
-        );
-        if (missingIds.length > 0) {
-          const { data: missingRows } = await sb
-            .from("shipments")
-            .select(SHIPMENT_SELECT_COLS)
-            .in("shipment_id", missingIds);
-          if (Array.isArray(missingRows)) {
-            for (const mr of missingRows as Record<string, unknown>[]) {
-              const id = String(mr.shipment_id || "");
-              if (id && !loadedIds.has(id)) {
-                this.shipments.push(mapSupabaseShipmentRow(mr, undefined, this.facilities));
-                loadedIds.add(id);
-              }
-            }
-          }
-        }
+        await this.hydrateReferencedShipments(sb);
 
         const tmsMismatches = this.shipments.filter(
           (s) => s.stage !== "Cancelled" && s.buy > 0 && s.sell > 0 && s.buy > s.sell,
@@ -2678,6 +2832,8 @@ class OpsStore {
 
   dismissEmail(id: string): boolean {
     this.dismissedEmailIds.add(id);
+    const threadId = normalizeGmailThreadId(this.crucialEmails.find((e) => e.id === id)?.threadId);
+    if (threadId) this.dismissedThreads.set(threadId, Date.now());
     const before = this.crucialEmails.length;
     this.crucialEmails = this.crucialEmails.filter((e) => e.id !== id);
     this.extensionEmails = this.extensionEmails.filter((e) => e.id !== id);
