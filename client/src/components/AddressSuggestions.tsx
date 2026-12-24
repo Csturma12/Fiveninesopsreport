@@ -38,6 +38,7 @@ function newSession(): string {
 /** Saved facilities and Google addresses for what is being typed. Google is called by the server. */
 export const AddressSuggestions: React.FC<AddressSuggestionsProps> = ({ query, onPick, onClose }) => {
   const [result, setResult] = useState<SuggestResponse | null>(null);
+  const [resultFor, setResultFor] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pickingId, setPickingId] = useState<string | null>(null);
   const sessionRef = useRef(newSession());
@@ -69,6 +70,7 @@ export const AddressSuggestions: React.FC<AddressSuggestionsProps> = ({ query, o
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setResult((await res.json()) as SuggestResponse);
+        setResultFor(text);
       } catch {
         if (!controller.signal.aborted) {
           setResult(null);
@@ -134,7 +136,7 @@ export const AddressSuggestions: React.FC<AddressSuggestionsProps> = ({ query, o
           <li key={`${item.source}-${item.id}`}>
             <button
               type="button"
-              disabled={pickingId !== null}
+              disabled={pickingId !== null || resultFor !== text}
               onClick={() => void pick(item)}
               className="w-full text-left px-2 py-1.5 flex items-center justify-between gap-2 hover:opacity-80"
             >

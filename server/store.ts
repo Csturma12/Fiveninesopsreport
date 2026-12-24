@@ -1613,14 +1613,26 @@ class OpsStore {
     }
   }
 
+  /** What open browsers were last told about, so whichever refresh reads new mail first announces it. */
+  private publishedFeed = "";
+
+  private feedSnapshot(): string {
+    return JSON.stringify([this.gmailFeed.status, this.commsEmails.map((e) => [e.id, e.loadId])]);
+  }
+
+  private publishFeedChange(): void {
+    const current = this.feedSnapshot();
+    if (current === this.publishedFeed) return;
+    this.publishedFeed = current;
+    broadcastOpsEvent("inbox_updated", { count: this.crucialEmails.length });
+  }
+
   /** Pull the latest Pub/Sub mail and tell open browsers when something changed. */
   async syncCommsFeed(client?: SupabaseClient): Promise<void> {
     const sb = client ?? this.getSupabase();
     if (!sb || !this.supabaseConnected) return;
     if (this.commsSyncInFlight) return this.commsSyncInFlight;
     this.commsSyncInFlight = (async () => {
-      const snapshot = () => JSON.stringify([this.gmailFeed.status, this.commsEmails.map((e) => [e.id, e.loadId])]);
-      const before = snapshot();
       try {
         await this.loadCommsFeed(sb);
       } catch (err) {
@@ -1628,9 +1640,8 @@ class OpsStore {
         console.warn("[comms-feed] Sync failed:", err instanceof Error ? err.message : String(err));
       }
       this.rebuildMergedInbox();
-      const changed = snapshot() !== before;
-      if (changed) await this.hydrateReferencedShipments(sb).catch(() => {});
-      if (changed) broadcastOpsEvent("inbox_updated", { count: this.crucialEmails.length });
+      if (this.feedSnapshot() !== this.publishedFeed) await this.hydrateReferencedShipments(sb).catch(() => {});
+      this.publishFeedChange();
     })().finally(() => {
       this.commsSyncInFlight = null;
     });
@@ -2253,6 +2264,7 @@ class OpsStore {
         this.rebuildMergedInbox();
 
         await this.hydrateReferencedShipments(sb);
+        this.publishFeedChange();
 
         const tmsMismatches = this.shipments.filter(
           (s) => s.stage !== "Cancelled" && s.buy > 0 && s.sell > 0 && s.buy > s.sell,
@@ -2835,8 +2847,13 @@ class OpsStore {
 
   dismissEmail(id: string): boolean {
     this.dismissedEmailIds.add(id);
-    const threadId = normalizeGmailThreadId(this.crucialEmails.find((e) => e.id === id)?.threadId);
-    if (threadId) this.dismissedThreads.set(threadId, Date.now());
+    const target = this.crucialEmails.find((e) => e.id === id);
+    const messageId = normalizeGmailThreadId(target?.messageId);
+    // A captured email can lack its thread id, so also use the thread of the feed row for the same message.
+    const twin = messageId ? this.commsEmails.find((e) => normalizeGmailThreadId(e.messageId) === messageId) : undefined;
+    for (const threadId of [target?.threadId, twin?.threadId].map(normalizeGmailThreadId)) {
+      if (threadId) this.dismissedThreads.set(threadId, Date.now());
+    }
     const before = this.crucialEmails.length;
     this.crucialEmails = this.crucialEmails.filter((e) => e.id !== id);
     this.extensionEmails = this.extensionEmails.filter((e) => e.id !== id);

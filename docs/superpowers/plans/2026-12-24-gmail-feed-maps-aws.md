@@ -27,7 +27,7 @@ Fargate CloudFormation stack replaces App Runner.
 `server/index.ts`, `shared/tai-webhook-schema.ts`, `client/src/components/panel/InboxStreamView.tsx`, `client/src/App.tsx`.
 **Produces:** `normalizeGmailThreadId`, `gmailThreadIdFromUrl`, `evaluateFeedHealth(state, now): GmailFeedHealth`,
 `fetchCommsFeed(sb, limit)`, `store.syncCommsFeed()`, `GET /api/inbox` → `feed`.
-- [ ] Failing tests, implement, pass, commit
+- [x] Failing tests, implement, pass, commit
 
 ### Task 2: Google Maps
 **Files:** Create `server/google-maps.ts`, `test/google-maps.test.ts`, `client/src/components/AddressSuggestions.tsx`;
@@ -35,8 +35,8 @@ modify `server/routes.ts`, `client/src/components/CompactLoadBuilder.tsx`,
 `client/src/components/panel/RatesView.tsx`, `client/src/components/panel/panelTypes.ts`.
 **Produces:** `lookupGoogleRoadMiles(input, deps)`, `suggestAddresses(q, facilities, deps)`, `getPlaceAddress(id, deps)`,
 `GET /api/addresses/suggest`, `GET /api/addresses/place/:id`, `milesSource` on rate estimates.
-- [ ] Failing tests, implement, pass, commit
+- [x] Failing tests, implement, pass, commit
 
 ### Task 3: AWS
 **Files:** Rewrite `infra/aws/cloudformation.yaml`, `infra/aws/deploy.sh`, `infra/aws/README.md`; modify `.env.example`.
-- [ ] `cfn-lint` clean, `bash -n` clean, commit
+- [x] `cfn-lint` clean, `bash -n` clean, commit

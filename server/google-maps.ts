@@ -32,6 +32,8 @@ export interface LaneDistanceResult {
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 500;
+/** Two lookups can run back to back while someone waits for a quote. */
+const LOOKUP_TIMEOUT_MS = 3_000;
 const METERS_PER_MILE = 1609.344;
 const CANADA = new Set(["AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT"]);
 const distanceCache = new Map<string, { expiresAt: number; result: LaneDistanceResult }>();
@@ -75,7 +77,7 @@ async function milesFromRoutes(origin: string, destination: string, key: string,
       travelMode: "DRIVE",
       routingPreference: "TRAFFIC_UNAWARE",
     }),
-    signal: AbortSignal.timeout(6_000),
+    signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
   });
   if (!res.ok) return null;
   const body = (await res.json()) as { routes?: Array<{ distanceMeters?: number }> };
@@ -85,7 +87,7 @@ async function milesFromRoutes(origin: string, destination: string, key: string,
 async function milesFromMatrix(origin: string, destination: string, key: string, fetchFn: typeof fetch) {
   const params = new URLSearchParams({ origins: origin, destinations: destination, mode: "driving", key });
   const res = await fetchFn(`https://maps.googleapis.com/maps/api/distancematrix/json?${params}`, {
-    signal: AbortSignal.timeout(6_000),
+    signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
   });
   if (!res.ok) return null;
   const body = (await res.json()) as {

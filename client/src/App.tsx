@@ -6,7 +6,7 @@ import { isHiddenCustomer, type BootstrapPayload, type CrmLeadItem, type Crucial
 import { buildGmailContainerSearchUrl } from "@shared/container-extractor";
 import { POD_FILE_ACCEPT, podMimeTypeForFile } from "./lib/pod-file";
 import { formatReceived } from "./lib/format-received";
-import { GmailFeedNotice } from "./components/GmailFeedNotice";
+import { GmailFeedNotice, uncheckedFeed } from "./components/GmailFeedNotice";
 import { CompactLoadBuilder } from "./components/CompactLoadBuilder";
 import { UnifiedDispatchView } from "./components/UnifiedDispatchView";
 import { GmailToolkitPanel } from "./components/GmailToolkitPanel";
@@ -213,7 +213,7 @@ export const App: React.FC = () => {
   const refreshInboxStream = useCallback(async () => {
     try {
       const res = await fetch("/api/inbox", { credentials: "include" });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as {
         items?: LiveCrucialEmail[];
         emails?: LiveCrucialEmail[];
@@ -226,6 +226,7 @@ export const App: React.FC = () => {
       }
     } catch {
       // Keep bootstrap inbox fallback
+      setGmailFeed(uncheckedFeed);
     }
   }, []);
 

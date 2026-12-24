@@ -60,6 +60,8 @@ Parameters:
   AppBaseUrl:
     Type: String
     Default: ""
+    AllowedPattern: "^(https://.+)?$"
+    ConstraintDescription: AppBaseUrl must start with https://.
     Description: >-
       Public HTTPS URL on your own domain, e.g. https://ops.example.com. Required when DeployService=true.
 

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import express from "express";
 import {
   evaluateFeedHealth,
   fetchCommsFeed,
@@ -8,6 +11,8 @@ import {
   normalizeGmailThreadId,
   type CommsFeedRow,
 } from "../server/comms-feed";
+import { closeAllSseClients, addSseClient } from "../server/events";
+import { registerApiRoutes } from "../server/routes";
 import { store } from "../server/store";
 
 const DEC = "1885229725753564920";
@@ -45,7 +50,7 @@ function fakeSupabase(rows: unknown, state: unknown, errors: { rows?: boolean; s
 
 async function withStore(run: () => Promise<void> | void) {
   const s = store as unknown as Record<string, unknown>;
-  const keys = ["extensionEmails", "remoteInboxEmails", "commsEmails", "crucialEmails", "supabaseConnected", "gmailFeed", "dismissedEmailIds", "dismissedThreads"];
+  const keys = ["extensionEmails", "remoteInboxEmails", "commsEmails", "crucialEmails", "supabaseConnected", "gmailFeed", "dismissedEmailIds", "dismissedThreads", "publishedFeed"];
   const saved = Object.fromEntries(keys.map((k) => [k, s[k]]));
   Object.assign(s, {
     extensionEmails: [], remoteInboxEmails: [], commsEmails: [], crucialEmails: [],
@@ -151,6 +156,21 @@ test("dismissing hides the thread until a newer message arrives", async () => {
   });
 });
 
+test("dismissing a captured email without a thread id also hides its feed copy", async () => {
+  await withStore(async () => {
+    const s = store as unknown as Record<string, unknown>;
+    const mail = fakeSupabase([row({ received_at: new Date(Date.now() - 3_600_000).toISOString() })], []);
+    await store.syncCommsFeed(mail);
+    const { threadId: _drop, ...copy } = store.getInboxItems()[0];
+    s.extensionEmails = [{ ...copy, id: "captured", source: "extension" }];
+    await store.syncCommsFeed(mail);
+    assert.deepEqual(store.getInboxItems().map((e) => e.id), ["captured"]);
+    store.dismissEmail("captured");
+    await store.syncCommsFeed(mail);
+    assert.equal(store.getInboxItems().length, 0);
+  });
+});
+
 test("a failed read keeps the last good mail and marks the feed unknown", async () => {
   await withStore(async () => {
     await store.syncCommsFeed(fakeSupabase([row()], [{ updated_at: new Date().toISOString(), watch_expiration: null }]));
@@ -160,5 +180,42 @@ test("a failed read keeps the last good mail and marks the feed unknown", async 
     const out = await fetchCommsFeed(fakeSupabase([row()], null, { state: true }));
     assert.equal(out.rows?.length, 1);
     assert.equal(out.health.status, "unknown");
+  });
+});
+
+test("mail first read by the store refresh is still announced, once", async () => {
+  await withStore(async () => {
+    const sent: string[] = [];
+    const res = { writeHead() {}, setHeader() {}, flushHeaders() {}, on() {}, end() {}, write: (m: string) => sent.push(m) };
+    addSseClient(res as never);
+    const announced = () => sent.filter((m) => m.includes("inbox_updated")).length;
+    try {
+      const sb = fakeSupabase([row()], []);
+      await (store as unknown as { loadCommsFeed(c: SupabaseClient): Promise<void> }).loadCommsFeed(sb);
+      await store.syncCommsFeed(sb);
+      assert.equal(announced(), 1);
+      await store.syncCommsFeed(sb);
+      assert.equal(announced(), 1);
+    } finally {
+      closeAllSseClients();
+    }
+  });
+});
+
+test("ordinary feed mail does not become an AP task", async () => {
+  await withStore(async () => {
+    await store.syncCommsFeed(fakeSupabase([row({ subject: "Newsletter" })], []));
+    assert.equal(store.getInboxItems()[0].diffType, "general_email");
+    const app = express();
+    registerApiRoutes(app, {});
+    const server = http.createServer(app);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const out = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/panel/ap-tasks`);
+      assert.equal(out.status, 200);
+      assert.deepEqual(((await out.json()) as { tasks: unknown[] }).tasks, []);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

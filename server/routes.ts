@@ -94,7 +94,8 @@ function ensureSeededApTasks(): PanelApTask[] {
   if (apTasksInitialized) return panelApTasks;
   apTasksInitialized = true;
   for (const em of store.crucialEmails) {
-    if (em.category === "tenders") continue;
+    // Ordinary mail from the feed is not an accounting exception.
+    if (em.category === "tenders" || em.diffType === "general_email") continue;
     const ship = store.shipments.find((s) => s.id === em.loadId);
     const isTonu = /\btonu\b/i.test(`${em.subject} ${em.operationalNote || ""}`);
     panelApTasks.push({

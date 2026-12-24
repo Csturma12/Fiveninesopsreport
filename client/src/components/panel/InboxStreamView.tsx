@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { formatReceived } from "../../lib/format-received";
-import { GmailFeedNotice } from "../GmailFeedNotice";
+import { GmailFeedNotice, uncheckedFeed } from "../GmailFeedNotice";
 import {
   captureGmailInbox,
   openEmailInGmail,
@@ -79,9 +79,12 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
       if (ok && Array.isArray(rows)) {
         setServerItems(rows);
         setFeed(data.feed ?? null);
+      } else {
+        setFeed(uncheckedFeed);
       }
     } catch {
       // Keep prop-based fallback
+      setFeed(uncheckedFeed);
     }
   }, []);
 

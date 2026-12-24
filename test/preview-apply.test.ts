@@ -17,7 +17,7 @@ test("a Gmail preview only sends TAI the fields a person submitted", async () =>
   registerApiRoutes(app, {
     bookingOptions: { billingWriteEnabled: true },
     helperOptions: {
-      credential: { mode: "api_key", key: "fixture" } as never,
+      credential: "fixture-preview-tai-cred-3310",
       baseUrl: "https://tai.fixture.test",
       liveAllowed: true,
       writebackEnabled: true,
@@ -35,6 +35,7 @@ test("a Gmail preview only sends TAI the fields a person submitted", async () =>
     fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   try {
     for (const diffType of ["general_email", "missing_pod"] as const) {
+      Object.assign(load, structuredClone(loadSnap));
       store.crucialEmails = [{
         id: "gmail-preview", category: "diffs", source: "gmail_push", subject: "s", from: "a@example.com", received: "x",
         loadId: load.id, diffType, diffLabel: "", diffValue: "", ctaLabel: "", body: "preview",
@@ -43,8 +44,10 @@ test("a Gmail preview only sends TAI the fields a person submitted", async () =>
       } as CrucialEmailItem];
       assert.equal((await apply({ po: "", operationalNote: " " })).status, 409);
       assert.equal(calls.length, 0);
-      await apply({ operationalNote: "Reviewed note" });
-      await apply({ sellRate: 1234 });
+      assert.equal((await apply({ operationalNote: "Reviewed note" })).status, 200);
+      assert.equal(load.operationalNote, "Reviewed note");
+      const rate = await apply({ sellRate: 1234 });
+      assert.match(calls.join("\n"), /1234/, `rate not sent: HTTP ${rate.status}`);
       assert.doesNotMatch(calls.join("\n"), /WRONG/);
       assert.doesNotMatch(JSON.stringify(load), /WRONG/);
       calls.length = 0;
