@@ -83,7 +83,7 @@ export type LiveOpsShipment = Omit<OpsShipment, "stage" | "rateconStatus"> & {
 export type LiveCrucialEmail = Omit<CrucialEmailItem, "extractedFields"> & {
   messageId?: string;
   unread?: boolean;
-  source?: "extension" | "ap_inbox" | "intake_draft" | "seed" | string;
+  source?: "extension" | "ap_inbox" | "intake_draft" | "seed" | "gmail_push" | string;
   extractedFields?: {
     customer?: string;
     po?: string;
@@ -226,6 +226,8 @@ export interface LaneRateEstimateResult {
   highSell: number;
   targetBuy: number;
   estMiles: number;
+  /** Where estMiles came from. Only "google" is a routed distance. */
+  milesSource?: "google" | "entered" | "history" | "default";
   recentMatches: Array<{
     id: string;
     customer: string;

@@ -171,6 +171,7 @@ export const RatesView: React.FC<RatesViewProps> = ({
           highSell: Number(data.highSell) || 0,
           targetBuy: Number(data.targetBuy) || 0,
           estMiles: Number(data.estMiles) || 0,
+          milesSource: data.milesSource,
           recentMatches: Array.isArray(data.recentMatches) ? data.recentMatches : [],
         });
       } else {
@@ -354,7 +355,11 @@ export const RatesView: React.FC<RatesViewProps> = ({
               Sample Size: <strong className="font-mono">{result.sampleSize}</strong> TAI loads
             </span>
             <span className="font-mono" style={{ color: "var(--pf-text-muted)" }}>
-              Est. {result.estMiles.toLocaleString()} mi
+              {result.milesSource === "google"
+                ? `${result.estMiles.toLocaleString()} mi (Google road miles)`
+                : result.milesSource === "entered"
+                ? `${result.estMiles.toLocaleString()} mi (entered)`
+                : `Est. ${result.estMiles.toLocaleString()} mi (not routed)`}
               {result.linehaulPerMile
                 ? ` · $${result.linehaulPerMile.toFixed(2)}/mi LH`
                 : result.estMiles > 0

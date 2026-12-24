@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation } from "wouter";
 import type { LoadEntry } from "@shared/load-entry";
 import { extractLoadEntryFromEmail } from "@shared/email-extractor";
-import { isHiddenCustomer, type BootstrapPayload, type CrmLeadItem, type CrucialEmailItem, type OpsShipment } from "@shared/tai-webhook-schema";
+import { isHiddenCustomer, type BootstrapPayload, type CrmLeadItem, type CrucialEmailItem, type GmailFeedHealth, type OpsShipment } from "@shared/tai-webhook-schema";
 import { buildGmailContainerSearchUrl } from "@shared/container-extractor";
 import { POD_FILE_ACCEPT, podMimeTypeForFile } from "./lib/pod-file";
+import { formatReceived } from "./lib/format-received";
+import { GmailFeedNotice } from "./components/GmailFeedNotice";
 import { CompactLoadBuilder } from "./components/CompactLoadBuilder";
 import { UnifiedDispatchView } from "./components/UnifiedDispatchView";
 import { GmailToolkitPanel } from "./components/GmailToolkitPanel";
@@ -164,6 +166,7 @@ export const App: React.FC = () => {
   ]);
   const [aiDraft, setAiDraft] = useState("");
   const [liveInboxItems, setLiveInboxItems] = useState<LiveCrucialEmail[]>([]);
+  const [gmailFeed, setGmailFeed] = useState<GmailFeedHealth | null>(null);
   const [syncingInbox, setSyncingInbox] = useState(false);
   const [panelViewRequest, setPanelViewRequest] = useState<{ view: PanelViewId; nonce: number } | null>(null);
   const panelViewNonceRef = useRef(0);
@@ -208,7 +211,12 @@ export const App: React.FC = () => {
     try {
       const res = await fetch("/api/inbox", { credentials: "include" });
       if (!res.ok) return;
-      const json = (await res.json()) as { items?: LiveCrucialEmail[]; emails?: LiveCrucialEmail[] };
+      const json = (await res.json()) as {
+        items?: LiveCrucialEmail[];
+        emails?: LiveCrucialEmail[];
+        feed?: GmailFeedHealth;
+      };
+      setGmailFeed(json.feed ?? null);
       const rows = json.items || json.emails;
       if (Array.isArray(rows)) {
         setLiveInboxItems(rows);
@@ -770,6 +778,10 @@ export const App: React.FC = () => {
   );
 
   const handleApplyEmailAction = async (em: CrucialEmailItem) => {
+    if (em.diffType === "general_email") {
+      openReviewModal(em);
+      return;
+    }
     if (em.diffType === "new_tender" || em.loadId === "NEW") {
       await handleExtractModalToBuilder(em);
       return;
@@ -1192,9 +1204,10 @@ export const App: React.FC = () => {
   const filteredDashboardEmails = mergedInboxEmails.filter((e) => {
     if (inboxFilter === "all") return true;
     if (inboxFilter === "tenders") {
-      return e.category === "tenders" || e.diffType === "new_tender" || e.loadId === "NEW";
+      return e.diffType !== "general_email" && (e.category === "tenders" || e.loadId === "NEW");
     }
     if (inboxFilter === "diffs") {
+      if (e.loadId === "NEW" && e.diffType === "general_email") return false;
       return e.category === "diffs" || (Boolean(e.loadId) && e.loadId !== "NEW" && e.category !== "pod");
     }
     if (inboxFilter === "pod") {
@@ -1447,6 +1460,8 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
+                <GmailFeedNotice feed={gmailFeed} />
+
                 <div className="grid lg:grid-cols-2 gap-3.5">
                   {filteredDashboardEmails.map((em) => {
                       const matchedLoad = em.loadId !== "NEW" ? data.shipments.find((s) => s.id === em.loadId) : undefined;
@@ -1472,7 +1487,7 @@ export const App: React.FC = () => {
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 {em.loadId === "NEW" ? (
                                   <span className="font-mono font-bold" style={{ color: "var(--pf-action)" }}>
-                                    NEW TENDER
+                                    {em.diffType === "general_email" ? "MAIL" : "NEW TENDER"}
                                   </span>
                                 ) : (
                                   <button
@@ -1499,7 +1514,7 @@ export const App: React.FC = () => {
                               </div>
                               <span className="inline-flex items-center gap-1.5 min-w-0">
                                 <span className="truncate" style={{ color: "var(--pf-text-subtle)" }}>
-                                  {em.from} · {em.received}
+                                  {em.from} · {formatReceived(em.received)}
                                 </span>
                                 <button
                                   type="button"
@@ -1945,7 +1960,7 @@ export const App: React.FC = () => {
                       )}
                       <span style={{ color: "var(--pf-text-muted)" }}>
                         {reviewEmail.senderName ? `${reviewEmail.senderName} <${reviewEmail.from}>` : reviewEmail.from} ·{" "}
-                        {reviewEmail.received}
+                        {formatReceived(reviewEmail.received)}
                       </span>
                     </div>
                     <h2 className="text-base font-semibold truncate mt-1">{reviewEmail.subject}</h2>
@@ -2095,6 +2110,11 @@ export const App: React.FC = () => {
                       style={{ background: "var(--pf-bg)", border: "1px solid var(--pf-border)" }}
                     >
                       {reviewEmail.fullBody || reviewEmail.body}
+                      {reviewEmail.source === "gmail_push" && (
+                        <p className="mt-2 font-semibold" style={{ color: "var(--pf-warning)" }}>
+                          Preview only. Open in Gmail for the full message and attachments.
+                        </p>
+                      )}
                     </div>
 
                     {/* Container Event Timeline */}
