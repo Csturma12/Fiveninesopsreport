@@ -1173,6 +1173,8 @@ class OpsStore {
   supabaseError: string | null = null;
   lastSyncAt: string | undefined = undefined;
   supabaseSyncedOnce = false;
+  /** The first load. Requests wait for it rather than answer with sample data; once done, waiting costs nothing. */
+  private firstSync: Promise<void> | null = null;
   realtimeSubscribed = false;
   refreshTimer: NodeJS.Timeout | null = null;
   refreshInFlight: Promise<void> | null = null;
@@ -2312,7 +2314,8 @@ class OpsStore {
     }
     if (!this.supabaseSyncedOnce) {
       this.supabaseSyncedOnce = true;
-      await this.refreshFromSupabase();
+      this.firstSync = this.refreshFromSupabase();
+      await this.firstSync;
 
       // Subscribe to Supabase Realtime for instant cross-app updates
       sb.channel("fivenines-live-sync")
@@ -2388,9 +2391,8 @@ class OpsStore {
         }, 30_000);
         this.refreshTimer.unref?.();
       }
-    } else if (!this.supabaseConnected && this.refreshInFlight) {
-      // The first load is still running: wait for it rather than answer with sample data.
-      await this.refreshInFlight;
+    } else {
+      await this.firstSync;
     }
   }
 
@@ -2409,6 +2411,7 @@ class OpsStore {
     const sortAsc = String(params.sortDir || "desc").toLowerCase() === "asc";
     const pickupDate = params.pickupDate?.trim();
 
+    await this.firstSync;
     const sb = this.getSupabase();
     if (sb && this.supabaseConnected) {
       const stopDateIds = pickupDate ? this.shipments

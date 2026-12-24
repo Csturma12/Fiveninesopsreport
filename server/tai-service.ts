@@ -3734,8 +3734,8 @@ export async function answerGroundedOpsQuestion(
   const ql = q.toLowerCase();
   const sb = store.getSupabase();
 
-  // Ensure live data is initialized if Supabase is configured and never synced yet
-  if (store.isSupabaseConfigured && !store.supabaseConnected) {
+  // Wait for the first load of live data
+  if (store.isSupabaseConfigured) {
     await store.initSupabaseSyncAndRealtime();
   }
 
