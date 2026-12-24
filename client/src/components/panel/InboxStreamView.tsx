@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LoadEntry } from "@shared/load-entry";
-import type { CrucialEmailItem, OpsShipment } from "@shared/tai-webhook-schema";
+import type { CrucialEmailItem, GmailFeedHealth, OpsShipment } from "@shared/tai-webhook-schema";
 import {
   CheckCircle2,
   ExternalLink,
@@ -11,6 +11,8 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
+import { formatReceived } from "../../lib/format-received";
+import { GmailFeedNotice, uncheckedFeed } from "../GmailFeedNotice";
 import {
   captureGmailInbox,
   openEmailInGmail,
@@ -35,6 +37,9 @@ type InboxFilterTab = "all" | "crucial" | "matched";
 
 const PROD_INGEST_ORIGIN = "https://fivenines-gbots.fly.dev";
 
+/** Values found in a preview of a matched load are guesses, so they are never prefilled for TAI. */
+const isMatchedPreview = (em: LiveCrucialEmail) => em.source === "gmail_push" && Boolean(em.loadId) && em.loadId !== "NEW";
+
 export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   crucialEmails,
   shipments,
@@ -49,6 +54,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   const [filter, setFilter] = useState<InboxFilterTab>("all");
   const [query, setQuery] = useState<string>("");
   const [serverItems, setServerItems] = useState<LiveCrucialEmail[]>([]);
+  const [feed, setFeed] = useState<GmailFeedHealth | null>(null);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [expandedEmailId, setExpandedEmailId] = useState<string | null>(null);
   const [extractingId, setExtractingId] = useState<string | null>(null);
@@ -67,18 +73,25 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
         ok?: boolean;
         items?: LiveCrucialEmail[];
         emails?: LiveCrucialEmail[];
+        feed?: GmailFeedHealth;
       }>("/api/inbox", { method: "GET" }, apiCtxRef.current);
       const rows = data.items || data.emails;
       if (ok && Array.isArray(rows)) {
         setServerItems(rows);
+        setFeed(data.feed ?? null);
+      } else {
+        setFeed(uncheckedFeed);
       }
     } catch {
       // Keep prop-based fallback
+      setFeed(uncheckedFeed);
     }
   }, []);
 
   useEffect(() => {
     void fetchServerInbox();
+    const timer = setInterval(() => void fetchServerInbox(), 60_000);
+    return () => clearInterval(timer);
   }, [fetchServerInbox]);
 
   const handleSyncActiveGmailInbox = async () => {
@@ -163,6 +176,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return mergedEmails.filter((em) => {
+      if (filter === "crucial" && em.diffType === "general_email") return false;
       if (filter === "crucial" && !(em.diffType === "new_tender" || !em.applied)) return false;
       if (filter === "matched" && (!em.loadId || em.loadId === "NEW")) return false;
       if (!q) return true;
@@ -222,9 +236,10 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   const handleApplyReviewedExtraction = async (em: LiveCrucialEmail) => {
     setExtractingId(em.id);
     try {
-      const poVal = reviewPo[em.id] ?? em.extractedFields?.customerPO ?? em.extractedPo ?? "";
-      const rateVal = reviewRate[em.id] ?? em.extractedFields?.sellRate ?? em.extractedAmount ?? 0;
-      const noteVal = reviewNote[em.id] ?? em.extractedFields?.notes ?? em.operationalNote ?? "";
+      const found = isMatchedPreview(em) ? undefined : em;
+      const poVal = reviewPo[em.id] ?? found?.extractedFields?.customerPO ?? found?.extractedPo ?? "";
+      const rateVal = reviewRate[em.id] ?? found?.extractedFields?.sellRate ?? found?.extractedAmount ?? 0;
+      const noteVal = reviewNote[em.id] ?? found?.extractedFields?.notes ?? found?.operationalNote ?? "";
 
       const { ok, data } = await panelFetchJson<{ ok?: boolean; entry?: LoadEntry; message?: string }>(
         `/api/inbox/${encodeURIComponent(em.id)}/apply`,
@@ -266,7 +281,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
         <div>
           <h1 className="text-[18px] font-bold text-white tracking-tight">Live Gmail Inbox</h1>
           <p className="text-[11px]" style={{ color: "#8b95a5" }}>
-            {mergedEmails.length} thread(s) · Live extension &amp; AP stream
+            {mergedEmails.length} thread(s) · Gmail feed, extension &amp; AP
           </p>
         </div>
 
@@ -281,6 +296,8 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
           {syncing ? "Syncing…" : "↻ Sync Gmail"}
         </button>
       </div>
+
+      <GmailFeedNotice feed={feed} />
 
       {/* Filter Pills */}
       <div className="flex flex-wrap gap-1.5">
@@ -348,9 +365,12 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
             const matchedLoad =
               em.loadId && em.loadId !== "NEW" ? shipments.find((s) => s.id === em.loadId) : undefined;
             const ef = em.extractedFields || {};
-            const defaultPo = ef.customerPO || em.extractedPo || matchedLoad?.po || "";
-            const defaultRate = ef.sellRate || em.extractedAmount || matchedLoad?.sell || 0;
-            const defaultNote = ef.notes || em.operationalNote || "";
+            const foundPo = ef.customerPO || em.extractedPo || "";
+            const foundRate = ef.sellRate || em.extractedAmount || 0;
+            const preview = isMatchedPreview(em);
+            const defaultPo = preview ? "" : foundPo || matchedLoad?.po || "";
+            const defaultRate = preview ? 0 : foundRate || matchedLoad?.sell || 0;
+            const defaultNote = preview ? "" : ef.notes || em.operationalNote || "";
 
             return (
               <div
@@ -381,7 +401,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                           className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold shrink-0"
                           style={{ background: "rgba(245,174,57,0.16)", color: "#f5ae39" }}
                         >
-                          TENDER / MAIL
+                          {em.diffType === "general_email" ? "MAIL" : "TENDER / MAIL"}
                         </span>
                       )}
                       <span className="truncate" style={{ color: "#94a3b8" }}>
@@ -389,7 +409,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                       </span>
                     </div>
                     <span className="font-mono text-[10px] shrink-0" style={{ color: "#64748b" }}>
-                      {em.received}
+                      {formatReceived(em.received)}
                     </span>
                   </div>
 
@@ -461,7 +481,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                     style={{ background: "#0b0e11", borderTop: "1px solid #222933" }}
                   >
                     <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: "#66d9a2" }}>
-                      Extracted Freight Fields {matchedLoad ? `· Matched Load #${matchedLoad.id}` : "· Unbooked Tender"}
+                      Extracted Freight Fields {matchedLoad ? `· Matched Load #${matchedLoad.id}` : "· No matched load"}
                     </div>
 
                     {(ef.origin || ef.dest || ef.equipment) && (
@@ -480,7 +500,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                         <input
                           value={reviewPo[em.id] ?? defaultPo}
                           onChange={(e) => setReviewPo({ ...reviewPo, [em.id]: e.target.value })}
-                          placeholder="Customer PO"
+                          placeholder={preview && foundPo ? `Found: ${foundPo}` : "Customer PO"}
                           className="pf-input font-mono text-[11px]"
                         />
                       </div>
@@ -492,7 +512,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                           type="number"
                           value={reviewRate[em.id] ?? (defaultRate || "")}
                           onChange={(e) => setReviewRate({ ...reviewRate, [em.id]: Number(e.target.value) || 0 })}
-                          placeholder="0"
+                          placeholder={preview && foundRate ? `Found: ${foundRate}` : "0"}
                           className="pf-input font-mono text-[11px]"
                         />
                       </div>
@@ -511,6 +531,12 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                     >
                       {em.fullBody || em.body || em.subject}
                     </div>
+                    {em.source === "gmail_push" && (
+                      <p className="text-[10.5px]" style={{ color: "#f5ae39" }}>
+                        Preview only. Open in Gmail for the full message and attachments.
+                        {preview ? " Type the values to send; blank fields stay unchanged." : ""}
+                      </p>
+                    )}
 
                     <button
                       type="button"

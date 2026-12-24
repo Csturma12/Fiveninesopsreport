@@ -20,6 +20,7 @@ import {
 } from "@shared/load-entry";
 import type { CarrierOption, CustomerOption, SavedFacility } from "@shared/tai-webhook-schema";
 import { lookupZipCityState } from "../lib/zip-lookup";
+import { AddressSuggestions } from "./AddressSuggestions";
 import { AlertTriangle, BookmarkPlus, ChevronDown, ChevronRight, FileText, MoreHorizontal, Plus, Rocket, Sparkles, X } from "lucide-react";
 
 interface CompactLoadBuilderProps {
@@ -141,6 +142,10 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
     candidates: [],
   });
   const mapsSearchSeqRef = useRef(0);
+  const [suggestStopIdx, setSuggestStopIdx] = useState<number | null>(null);
+  // Address lookups finish later, so they must apply to the entry as it is then, not as it was when they started.
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
   const previewSeqRef = useRef(0);
   const [showItemDims, setShowItemDims] = useState<boolean>(false);
   const [showAccessorialPicker, setShowAccessorialPicker] = useState<boolean>(false);
@@ -176,8 +181,9 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
   const filteredTaiAccessorials = useMemo(() => searchTaiAccessorials(accQuery, 80), [accQuery]);
 
   const updateStop = (idx: number, patch: Partial<LoadEntryStop>) => {
-    const nextStops = entry.stops.map((s, i) => (i === idx ? { ...s, ...patch } : s));
-    onChange({ ...entry, stops: nextStops });
+    const current = entryRef.current;
+    const nextStops = current.stops.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+    onChange({ ...current, stops: nextStops });
   };
 
   const handleZipChange = (idx: number, zipVal: string) => {
@@ -331,11 +337,13 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
       next[next.length - 1] = { ...next[next.length - 1], stopType: "Drop" };
       next.push({ ...blank, stopType: "Last Drop" });
     }
+    setSuggestStopIdx(null);
     onChange({ ...entry, stops: next });
   };
 
   const removeStop = (idx: number) => {
     if (entry.stops.length <= 2) return;
+    setSuggestStopIdx(null);
     const next = entry.stops.filter((_, i) => i !== idx);
     next[0] = { ...next[0], stopType: "First Pickup" };
     next[next.length - 1] = { ...next[next.length - 1], stopType: "Last Drop" };
@@ -837,8 +845,13 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                   </span>
                   <input
                     value={st.companyName}
-                    onChange={(e) => updateStop(idx, { companyName: e.target.value })}
-                    placeholder="Facility / Company *"
+                    onChange={(e) => {
+                      updateStop(idx, { companyName: e.target.value });
+                      setSuggestStopIdx(idx);
+                    }}
+                    onKeyDown={(e) => e.key === "Escape" && setSuggestStopIdx(null)}
+                    autoComplete="off"
+                    placeholder="Facility / Company or address *"
                     className={`pf-input flex-1 min-w-0 ${!st.companyName.trim() ? "pf-input-missing" : ""}`}
                   />
                   <input
@@ -907,6 +920,27 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                     </button>
                   )}
                 </div>
+
+                {suggestStopIdx === idx && (
+                  <AddressSuggestions
+                    query={st.companyName}
+                    onClose={() => setSuggestStopIdx(null)}
+                    onPick={(a, source) => {
+                      updateStop(idx, {
+                        companyName: a.companyName || entryRef.current.stops[idx]?.companyName || a.streetAddress,
+                        streetAddress: a.streetAddress,
+                        city: a.city,
+                        state: a.state,
+                        zipCode: a.zipCode,
+                        contactName: a.contactName,
+                        phone: a.phone,
+                        savedFacilityMatched: source === "saved",
+                      });
+                      setSuggestStopIdx(null);
+                      onToast(`Filled ${[a.companyName || a.streetAddress, `${a.city}, ${a.state} ${a.zipCode}`.trim()].filter(Boolean).join(" · ")}`);
+                    }}
+                  />
+                )}
 
                 {/* Row 2: City + ST + Date + Window (Compact single strip) */}
                 <div className="grid grid-cols-12 gap-1.5">

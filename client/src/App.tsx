@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation } from "wouter";
 import type { LoadEntry } from "@shared/load-entry";
 import { extractLoadEntryFromEmail } from "@shared/email-extractor";
-import { isHiddenCustomer, type BootstrapPayload, type CrmLeadItem, type CrucialEmailItem, type OpsShipment } from "@shared/tai-webhook-schema";
+import { isHiddenCustomer, type BootstrapPayload, type CrmLeadItem, type CrucialEmailItem, type GmailFeedHealth, type OpsShipment } from "@shared/tai-webhook-schema";
 import { buildGmailContainerSearchUrl } from "@shared/container-extractor";
 import { POD_FILE_ACCEPT, podMimeTypeForFile } from "./lib/pod-file";
+import { formatReceived } from "./lib/format-received";
+import { GmailFeedNotice, uncheckedFeed } from "./components/GmailFeedNotice";
 import { CompactLoadBuilder } from "./components/CompactLoadBuilder";
 import { UnifiedDispatchView } from "./components/UnifiedDispatchView";
 import { GmailToolkitPanel } from "./components/GmailToolkitPanel";
@@ -130,6 +132,9 @@ function createDefaultBuilderEntry(): LoadEntry {
   };
 }
 
+/** Gmail feed mail matched to a load: its values are guesses from a preview, so they are never prefilled for TAI. */
+const isMatchedPreview = (em: CrucialEmailItem) => em.source === "gmail_push" && em.loadId !== "NEW";
+
 export const App: React.FC = () => {
   const [location, setLocation] = useLocation();
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -164,6 +169,7 @@ export const App: React.FC = () => {
   ]);
   const [aiDraft, setAiDraft] = useState("");
   const [liveInboxItems, setLiveInboxItems] = useState<LiveCrucialEmail[]>([]);
+  const [gmailFeed, setGmailFeed] = useState<GmailFeedHealth | null>(null);
   const [syncingInbox, setSyncingInbox] = useState(false);
   const [panelViewRequest, setPanelViewRequest] = useState<{ view: PanelViewId; nonce: number } | null>(null);
   const panelViewNonceRef = useRef(0);
@@ -207,14 +213,20 @@ export const App: React.FC = () => {
   const refreshInboxStream = useCallback(async () => {
     try {
       const res = await fetch("/api/inbox", { credentials: "include" });
-      if (!res.ok) return;
-      const json = (await res.json()) as { items?: LiveCrucialEmail[]; emails?: LiveCrucialEmail[] };
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        items?: LiveCrucialEmail[];
+        emails?: LiveCrucialEmail[];
+        feed?: GmailFeedHealth;
+      };
+      setGmailFeed(json.feed ?? null);
       const rows = json.items || json.emails;
       if (Array.isArray(rows)) {
         setLiveInboxItems(rows);
       }
     } catch {
       // Keep bootstrap inbox fallback
+      setGmailFeed(uncheckedFeed);
     }
   }, []);
 
@@ -617,6 +629,8 @@ export const App: React.FC = () => {
         if (seq !== extractSeqRef.current) return null;
         if (res.ok && out.entry) {
           setReviewExtractedEntry(out.entry);
+          // A preview of a matched load only sends what a person types.
+          if (isMatchedPreview(em)) return out.entry;
           setReviewPoDraft((prev) => prev || out.entry?.references.customerPO || "");
           setReviewSellDraft((prev) =>
             prev || (out.entry?.pricing.linehaulSell ? String(out.entry.pricing.linehaulSell) : ""),
@@ -648,6 +662,14 @@ export const App: React.FC = () => {
         em.loadId !== "NEW" ? data?.shipments.find((s) => s.id === em.loadId) : undefined;
       setReviewEmail(em);
       setReviewExtractedEntry(null);
+      if (isMatchedPreview(em)) {
+        setReviewPoDraft("");
+        setReviewSellDraft("");
+        setReviewBuyDraft("");
+        setReviewNoteDraft("");
+        void runLiveEmailExtraction(em, false);
+        return;
+      }
       setReviewPoDraft(liveEm.extractedFields?.po || em.extractedPo || matched?.po || "");
       const sellCandidate = liveEm.extractedFields?.rate ?? em.extractedAmount ?? matched?.sell;
       setReviewSellDraft(sellCandidate !== undefined && sellCandidate > 0 ? String(sellCandidate) : "");
@@ -770,6 +792,10 @@ export const App: React.FC = () => {
   );
 
   const handleApplyEmailAction = async (em: CrucialEmailItem) => {
+    if (em.diffType === "general_email") {
+      openReviewModal(em);
+      return;
+    }
     if (em.diffType === "new_tender" || em.loadId === "NEW") {
       await handleExtractModalToBuilder(em);
       return;
@@ -1192,9 +1218,10 @@ export const App: React.FC = () => {
   const filteredDashboardEmails = mergedInboxEmails.filter((e) => {
     if (inboxFilter === "all") return true;
     if (inboxFilter === "tenders") {
-      return e.category === "tenders" || e.diffType === "new_tender" || e.loadId === "NEW";
+      return e.diffType !== "general_email" && (e.category === "tenders" || e.loadId === "NEW");
     }
     if (inboxFilter === "diffs") {
+      if (e.loadId === "NEW" && e.diffType === "general_email") return false;
       return e.category === "diffs" || (Boolean(e.loadId) && e.loadId !== "NEW" && e.category !== "pod");
     }
     if (inboxFilter === "pod") {
@@ -1447,6 +1474,8 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
+                <GmailFeedNotice feed={gmailFeed} />
+
                 <div className="grid lg:grid-cols-2 gap-3.5">
                   {filteredDashboardEmails.map((em) => {
                       const matchedLoad = em.loadId !== "NEW" ? data.shipments.find((s) => s.id === em.loadId) : undefined;
@@ -1472,7 +1501,7 @@ export const App: React.FC = () => {
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 {em.loadId === "NEW" ? (
                                   <span className="font-mono font-bold" style={{ color: "var(--pf-action)" }}>
-                                    NEW TENDER
+                                    {em.diffType === "general_email" ? "MAIL" : "NEW TENDER"}
                                   </span>
                                 ) : (
                                   <button
@@ -1499,7 +1528,7 @@ export const App: React.FC = () => {
                               </div>
                               <span className="inline-flex items-center gap-1.5 min-w-0">
                                 <span className="truncate" style={{ color: "var(--pf-text-subtle)" }}>
-                                  {em.from} · {em.received}
+                                  {em.from} · {formatReceived(em.received)}
                                 </span>
                                 <button
                                   type="button"
@@ -1933,7 +1962,11 @@ export const App: React.FC = () => {
                         className="px-2 py-0.5 rounded font-bold"
                         style={{ background: "var(--pf-primary-dim)", color: "var(--pf-primary)" }}
                       >
-                        {reviewEmail.loadId === "NEW" ? "NEW TENDER" : `LOAD #${reviewEmail.loadId}`}
+                        {reviewEmail.loadId !== "NEW"
+                          ? `LOAD #${reviewEmail.loadId}`
+                          : reviewEmail.diffType === "general_email"
+                          ? "MAIL"
+                          : "NEW TENDER"}
                       </span>
                       {modalContainer && (
                         <span
@@ -1945,7 +1978,7 @@ export const App: React.FC = () => {
                       )}
                       <span style={{ color: "var(--pf-text-muted)" }}>
                         {reviewEmail.senderName ? `${reviewEmail.senderName} <${reviewEmail.from}>` : reviewEmail.from} ·{" "}
-                        {reviewEmail.received}
+                        {formatReceived(reviewEmail.received)}
                       </span>
                     </div>
                     <h2 className="text-base font-semibold truncate mt-1">{reviewEmail.subject}</h2>
@@ -2095,6 +2128,11 @@ export const App: React.FC = () => {
                       style={{ background: "var(--pf-bg)", border: "1px solid var(--pf-border)" }}
                     >
                       {reviewEmail.fullBody || reviewEmail.body}
+                      {reviewEmail.source === "gmail_push" && (
+                        <p className="mt-2 font-semibold" style={{ color: "var(--pf-warning)" }}>
+                          Preview only. Open in Gmail for the full message and attachments.
+                        </p>
+                      )}
                     </div>
 
                     {/* Container Event Timeline */}
@@ -2191,7 +2229,9 @@ export const App: React.FC = () => {
                       >
                         <div className="font-mono text-xs font-bold" style={{ color: "var(--pf-primary)" }}>
                           {reviewEmail.loadId === "NEW"
-                            ? "UNBOOKED CUSTOMER TENDER"
+                            ? reviewEmail.diffType === "general_email"
+                              ? "MAIL WITH NO MATCHED LOAD"
+                              : "UNBOOKED CUSTOMER TENDER"
                             : `MATCHED SHIPMENT #${reviewEmail.loadId}`}
                         </div>
                         <p className="text-xs leading-relaxed" style={{ color: "var(--pf-text-muted)" }}>
@@ -2208,6 +2248,12 @@ export const App: React.FC = () => {
                       <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--pf-text-muted)" }}>
                         Review &amp; Edit Extracted Update
                       </div>
+                      {isMatchedPreview(reviewEmail) && (
+                        <p className="text-[11px]" style={{ color: "var(--pf-warning)" }}>
+                          This is only a preview. Check the email in Gmail, then type the values to send. Blank fields stay
+                          unchanged.
+                        </p>
+                      )}
 
                       <div className="grid grid-cols-3 gap-2">
                         <div>
@@ -2217,7 +2263,7 @@ export const App: React.FC = () => {
                           <input
                             value={reviewPoDraft}
                             onChange={(e) => setReviewPoDraft(e.target.value)}
-                            placeholder="PO #"
+                            placeholder={isMatchedPreview(reviewEmail) && extractedPoVal !== "—" ? `Found: ${extractedPoVal}` : "PO #"}
                             className="pf-input font-mono font-semibold"
                           />
                         </div>
