@@ -34,9 +34,22 @@ If Amplify's `production` environment tracks `main`, merging starts a deployment
 
 - Staff sign-in is always required.
 - The app never connects to TAI, and requests to the main dashboard (`/api/pfd`) are refused. Pages that need either show no live data from them.
+- The write-back poller never runs here.
 - Incoming TAI webhooks are refused unless `TAI_WEBHOOK_SECRET` is set.
 
-It still reads the live Supabase data, which staff who sign in can see.
+## Reading and writing
+
+It reads the live Supabase data, which staff who sign in can see, and it writes to Supabase:
+
+- A carrier or buy change is added to `tai_carrier_assignments`. The poller on Fly sends it to TAI and confirms it,
+  the same as for the other dashboards. This is a real change to the load in TAI. If no poller is running on Fly,
+  the change stays queued.
+- Notes, RateCon status, references and new facilities are saved to Supabase only. They do not reach TAI from here.
+- Status changes, sell rates and POD uploads need TAI directly, so they are not sent and the page says so.
+- A load built here is not created in TAI. It gets a sandbox ID and is kept in memory only.
+
+To make this version read-only, add `ALLOW_LIVE_TAI_WRITES` = `false` in the console and deploy again. The
+`tai_writeback_enabled` switch in Supabase `app_settings` stops queued changes for every dashboard.
 
 ## Limits compared with Fly
 
