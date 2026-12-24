@@ -1509,6 +1509,8 @@ class OpsStore {
     const linked = String(row.shipments?.shipment_id ?? "").trim();
     if (linked) return linked;
     const refs = (row.shipment_refs || []).map((r) => String(r).trim().toLowerCase()).filter((r) => r.length >= 5);
+    // Load numbers are long enough to trust in free text; bare PO and BOL numbers are not.
+    refs.push(...(text.match(/\b\d{8,}\b/g) || []).filter((n) => this.shipments.some((s) => s.id === n)));
     const containers = extractContainerNumbers(`${text} ${refs.join(" ")}`);
     const hit =
       this.shipments.find((s) => refs.includes(s.id)) ||
@@ -1533,6 +1535,7 @@ class OpsStore {
     }
     const text = `${subject}\n${preview}`;
     const loadId = this.matchFeedRowToLoad(row, text);
+    if (isHiddenCustomer(this.shipments.find((s) => s.id === loadId)?.customer)) return null;
     const threadId = gmailThreadIdFromUrl(row.thread_url);
     const containerNumber = extractContainerNumbers(text)[0];
     const isPod = loadId !== "NEW" && row.category === "paperwork" && /\bpod\b|proof\s+of\s+delivery/i.test(subject);

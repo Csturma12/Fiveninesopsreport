@@ -2,7 +2,7 @@
 
 `cloudformation.yaml` runs the repository's [`Dockerfile`](../../Dockerfile) as one ECS Fargate task behind an HTTPS
 load balancer. It creates its own network, load balancer, log group (30 days) and image repository. The load balancer
-and the task both bill by the hour, even when idle.
+bills by the hour plus usage, and the task bills for its CPU and memory for as long as it runs, even when idle.
 
 App Runner was replaced because AWS closed it to new customers on April 30, 2026.
 
@@ -19,7 +19,7 @@ App Runner was replaced because AWS closed it to new customers on April 30, 2026
 | `SESSION_SECRET` | Required (`openssl rand -hex 32`) |
 | `GOOGLE_CLIENT_SECRET` | Google sign-in |
 | `SUPABASE_SERVICE_ROLE_KEY` | Live loads and the Gmail feed |
-| `TAI_WEBHOOK_SECRET` | Strongly recommended: without it, the webhook endpoints accept unauthenticated calls |
+| `TAI_WEBHOOK_SECRET` | Required: without it, the webhook endpoints accept unauthenticated calls |
 | `GOOGLE_MAPS_API_KEY` | Address suggestions and road miles |
 | `PFD_GATEWAY_TOKEN` | Dashboard gateway (same value as `OPS_GATEWAY_TOKEN` there) |
 | `WORKOS_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Optional |

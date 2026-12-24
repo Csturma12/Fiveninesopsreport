@@ -41,7 +41,8 @@ Parameters:
     AllowedValues: ["256", "512", "1024", "2048", "4096"]
     Description: >-
       Fargate CPU units (1024 = 1 vCPU). Valid CPU/Memory pairings: 256->512|1024,
-      512->1024|2048|3072|4096, 1024->2048|3072|4096, 2048->4096|6144|8192, 4096->8192|10240|12288.
+      512->1024|2048|3072|4096, 1024->2048|3072|4096|6144|8192, 2048->4096|6144|8192|10240|12288,
+      4096->8192|10240|12288.
 
   Memory:
     Type: String
@@ -176,7 +177,7 @@ Parameters:
   TaiWebhookSecretArn:
     Type: String
     Default: ""
-    Description: Strongly recommended Secrets Manager ARN containing TAI_WEBHOOK_SECRET.
+    Description: Secrets Manager ARN containing TAI_WEBHOOK_SECRET. Required when DeployService=true.
 
   PfdGatewayTokenSecretArn:
     Type: String
@@ -211,6 +212,45 @@ Rules:
         AssertDescription: AppBaseUrl is required when DeployService=true.
       - Assert: !Not [!Equals [!Ref SessionSecretArn, ""]]
         AssertDescription: SessionSecretArn is required when DeployService=true.
+      - Assert: !Not [!Equals [!Ref TaiWebhookSecretArn, ""]]
+        AssertDescription: TaiWebhookSecretArn is required when DeployService=true. Without it the webhooks accept anyone.
+  GoogleSignIn:
+    RuleCondition: !And [!Equals [!Ref DeployService, "true"], !Equals [!Ref AuthProvider, "google"]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref GoogleClientId, ""]]
+        AssertDescription: GoogleClientId is required when AuthProvider=google.
+      - Assert: !Not [!Equals [!Ref GoogleClientSecretArn, ""]]
+        AssertDescription: GoogleClientSecretArn is required when AuthProvider=google.
+  WorkosSignIn:
+    RuleCondition: !And [!Equals [!Ref DeployService, "true"], !Equals [!Ref AuthProvider, "workos"]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref WorkosClientId, ""]]
+        AssertDescription: WorkosClientId is required when AuthProvider=workos.
+  Memory256:
+    RuleCondition: !Equals [!Ref Cpu, "256"]
+    Assertions:
+      - Assert: !Contains [["512", "1024"], !Ref Memory]
+        AssertDescription: Memory does not fit Cpu=256. See the Cpu description.
+  Memory512:
+    RuleCondition: !Equals [!Ref Cpu, "512"]
+    Assertions:
+      - Assert: !Contains [["1024", "2048", "3072", "4096"], !Ref Memory]
+        AssertDescription: Memory does not fit Cpu=512. See the Cpu description.
+  Memory1024:
+    RuleCondition: !Equals [!Ref Cpu, "1024"]
+    Assertions:
+      - Assert: !Contains [["2048", "3072", "4096", "6144", "8192"], !Ref Memory]
+        AssertDescription: Memory does not fit Cpu=1024. See the Cpu description.
+  Memory2048:
+    RuleCondition: !Equals [!Ref Cpu, "2048"]
+    Assertions:
+      - Assert: !Contains [["4096", "6144", "8192", "10240", "12288"], !Ref Memory]
+        AssertDescription: Memory does not fit Cpu=2048. See the Cpu description.
+  Memory4096:
+    RuleCondition: !Equals [!Ref Cpu, "4096"]
+    Assertions:
+      - Assert: !Contains [["8192", "10240", "12288"], !Ref Memory]
+        AssertDescription: Memory does not fit Cpu=4096. See the Cpu description.
 
 Conditions:
   ShouldDeployService: !Equals [!Ref DeployService, "true"]

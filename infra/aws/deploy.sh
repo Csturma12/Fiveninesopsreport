@@ -29,6 +29,7 @@ Required environment variables when deploying the service (not --bootstrap-only)
   APP_BASE_URL                     Public HTTPS URL on your own domain (https://ops.example.com)
   CERTIFICATE_ARN                  ACM certificate ARN for that hostname, in the same region
   SESSION_SECRET_ARN               Secrets Manager ARN for SESSION_SECRET
+  TAI_WEBHOOK_SECRET_ARN           Secrets Manager ARN for TAI_WEBHOOK_SECRET
   AUTH_PROVIDER                    "google" (default) or "workos"
   When AUTH_PROVIDER=google:
     GOOGLE_CLIENT_ID               Google OAuth 2.0 client ID
@@ -40,7 +41,6 @@ Optional environment variables:
   SUPABASE_URL                     Supabase project HTTPS URL
   SUPABASE_SERVICE_ROLE_KEY_ARN    Secrets Manager ARN for SUPABASE_SERVICE_ROLE_KEY
   WORKOS_API_KEY_ARN               Secrets Manager ARN for WORKOS_API_KEY
-  TAI_WEBHOOK_SECRET_ARN           Secrets Manager ARN for TAI_WEBHOOK_SECRET (recommended)
   PFD_GATEWAY_TOKEN_ARN            Secrets Manager ARN for PFD_GATEWAY_TOKEN
   GOOGLE_MAPS_API_KEY_ARN          Secrets Manager ARN for GOOGLE_MAPS_API_KEY (addresses, road miles)
   OPENAI_API_KEY_ARN               Secrets Manager ARN for OPENAI_API_KEY
@@ -150,6 +150,7 @@ if [[ "${BOOTSTRAP_ONLY}" != "true" ]]; then
   [[ -n "${APP_BASE_URL:-}" ]] || missing+=("APP_BASE_URL")
   [[ -n "${CERTIFICATE_ARN:-}" ]] || missing+=("CERTIFICATE_ARN")
   [[ -n "${SESSION_SECRET_ARN:-}" ]] || missing+=("SESSION_SECRET_ARN")
+  [[ -n "${TAI_WEBHOOK_SECRET_ARN:-}" ]] || missing+=("TAI_WEBHOOK_SECRET_ARN")
   case "${AUTH_PROVIDER}" in
     google)
       [[ -n "${GOOGLE_CLIENT_ID:-}" ]] || missing+=("GOOGLE_CLIENT_ID")
@@ -238,11 +239,12 @@ add_param_if_set "GmailFreightToolkitOauthClientIds" "${GMAIL_FREIGHT_TOOLKIT_OA
 add_param_if_set "AllowedStaffEmails" "${ALLOWED_STAFF_EMAILS:-}"
 add_param_if_set "SupabaseUrl" "${SUPABASE_URL:-}"
 add_param_if_set "TaiBaseUrl" "${TAI_BASE_URL:-}"
-add_param_if_set "AllowLiveTaiWrites" "${ALLOW_LIVE_TAI_WRITES:-}"
-add_param_if_set "TaiWritebackEnabled" "${TAI_WRITEBACK_ENABLED:-}"
-add_param_if_set "BillingTaiWriteEnabled" "${BILLING_TAI_WRITE_ENABLED:-}"
-add_param_if_set "TaiAddressBookSaveEnabled" "${TAI_ADDRESS_BOOK_SAVE_ENABLED:-}"
-add_param_if_set "TaiWritebackPollerEnabled" "${TAI_WRITEBACK_POLLER_ENABLED:-}"
+# Always passed, so an unset variable turns writes off even if the stack had them on.
+add_param_if_set "AllowLiveTaiWrites" "${ALLOW_LIVE_TAI_WRITES:-false}"
+add_param_if_set "TaiWritebackEnabled" "${TAI_WRITEBACK_ENABLED:-false}"
+add_param_if_set "BillingTaiWriteEnabled" "${BILLING_TAI_WRITE_ENABLED:-false}"
+add_param_if_set "TaiAddressBookSaveEnabled" "${TAI_ADDRESS_BOOK_SAVE_ENABLED:-false}"
+add_param_if_set "TaiWritebackPollerEnabled" "${TAI_WRITEBACK_POLLER_ENABLED:-false}"
 add_param_if_set "TaiWritebackPollerScope" "${TAI_WRITEBACK_POLLER_SCOPE:-}"
 add_param_if_set "PfdBaseUrl" "${PFD_BASE_URL:-}"
 add_param_if_set "PfdGatewayTimeoutMs" "${PFD_GATEWAY_TIMEOUT_MS:-}"

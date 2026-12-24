@@ -927,7 +927,7 @@ export const CompactLoadBuilder: React.FC<CompactLoadBuilderProps> = ({
                     onClose={() => setSuggestStopIdx(null)}
                     onPick={(a, source) => {
                       updateStop(idx, {
-                        companyName: a.companyName,
+                        companyName: a.companyName || entryRef.current.stops[idx]?.companyName || a.streetAddress,
                         streetAddress: a.streetAddress,
                         city: a.city,
                         state: a.state,

@@ -66,6 +66,8 @@ test("Gmail thread ids normalize to one form", () => {
   assert.equal(normalizeGmailThreadId("1885229725753564"), "1885229725753564"); // 16 digits is already hex
   assert.equal(gmailThreadIdFromUrl(row().thread_url), HEX);
   assert.equal(gmailThreadIdFromUrl("https://mail.google.com/mail/u/0/#all/1a28fbe762c58c04"), "1a28fbe762c58c04");
+  assert.equal(normalizeGmailThreadId("thread-f:12345"), "3039");
+  assert.equal(gmailThreadIdFromUrl("https://mail.google.com/mail/u/0/#label/freight/1a28fbe762c58c04"), "1a28fbe762c58c04");
   assert.equal(gmailThreadIdFromUrl(null), "");
 });
 
@@ -105,6 +107,23 @@ test("feed rows match loads, stay out of tender and mismatch counts, and drop hi
     assert.equal(items[3].diffType, "general_email");
     assert.equal(items[3].loadId, "NEW");
     assert.equal(store.gmailFeed.status, "live");
+  });
+});
+
+test("a load number in the text matches, and a load of a hidden customer hides its mail", async () => {
+  await withStore(async () => {
+    const load = store.shipments.find((s) => /^\d{8,}$/.test(s.id))!;
+    const mail = [row({ subject: `Update on ${load.id}` })];
+    const customer = load.customer;
+    try {
+      await store.syncCommsFeed(fakeSupabase(mail, []));
+      assert.equal(store.getInboxItems()[0].loadId, load.id);
+      load.customer = "Quality Sausage";
+      await store.syncCommsFeed(fakeSupabase(mail, []));
+      assert.equal(store.getInboxItems().length, 0);
+    } finally {
+      load.customer = customer;
+    }
   });
 });
 

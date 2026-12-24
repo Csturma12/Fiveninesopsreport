@@ -155,8 +155,11 @@ export interface AddressSuggestResult {
 
 /** Groups the keystrokes and the final pick into one billed Google session. */
 function cleanSessionToken(token?: string): string | undefined {
-  return token && /^[A-Za-z0-9_-]{8,64}$/.test(token) ? token : undefined;
+  return token && /^[A-Za-z0-9_-]{8,36}$/.test(token) ? token : undefined;
 }
+
+/** Whole cities, ZIPs and regions are not usable as a stop address. */
+const AREA_TYPES = /^(locality|sublocality.*|neighborhood|postal_code.*|administrative_area.*|country|colloquial_area)$/;
 
 export async function suggestAddresses(
   rawQuery: string,
@@ -204,12 +207,13 @@ export async function suggestAddresses(
           placeId?: string;
           text?: { text?: string };
           structuredFormat?: { mainText?: { text?: string } };
+          types?: string[];
         };
       }>;
     };
     const google = (body.suggestions ?? [])
       .flatMap(({ placePrediction: p }): AddressSuggestion[] =>
-        p?.placeId
+        p?.placeId && !p.types?.some((t) => AREA_TYPES.test(t))
           ? [{
               source: "google",
               id: p.placeId,
@@ -238,7 +242,7 @@ export async function getPlaceAddress(
   deps?: GoogleMapsDeps & { sessionToken?: string },
 ): Promise<AddressSuggestion | null> {
   const key = resolveKey(deps);
-  if (!key || !/^[A-Za-z0-9_-]{10,300}$/.test(placeId)) return null;
+  if (!key || !/^[A-Za-z0-9_-]{10,}$/.test(placeId)) return null;
   const sessionToken = cleanSessionToken(deps?.sessionToken);
   const res = await (deps?.fetchImpl ?? fetch)(
     `https://places.googleapis.com/v1/places/${placeId}${sessionToken ? `?sessionToken=${sessionToken}` : ""}`,

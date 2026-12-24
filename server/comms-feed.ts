@@ -39,13 +39,14 @@ const FEED_COLUMNS =
 
 /** Gmail shows one thread id as decimal (`thread-f:188…`) or hex (`1a29…`). Return hex for both. */
 export function normalizeGmailThreadId(raw: string | null | undefined): string {
-  const id = String(raw || "").trim().replace(/^#?(?:thread|msg)-f:/i, "");
-  if (/^\d{18,20}$/.test(id)) return BigInt(id).toString(16);
+  const text = String(raw || "").trim();
+  const id = text.replace(/^#?(?:thread|msg)-f:/i, "");
+  if (/^\d{18,20}$/.test(id) || (id !== text && /^\d+$/.test(id))) return BigInt(id).toString(16);
   return /^[0-9a-f]{15,17}$/i.test(id) ? id.toLowerCase() : id;
 }
 
 export function gmailThreadIdFromUrl(url: string | null | undefined): string {
-  const match = String(url || "").match(/#[^/]+\/([^/?]+)$/);
+  const match = String(url || "").match(/#(?:[^/]+\/)+([^/?]+)$/);
   return match ? normalizeGmailThreadId(match[1]) : "";
 }
 

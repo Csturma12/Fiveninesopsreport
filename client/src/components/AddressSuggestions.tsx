@@ -43,6 +43,8 @@ export const AddressSuggestions: React.FC<AddressSuggestionsProps> = ({ query, o
   const sessionRef = useRef(newSession());
   const mountedRef = useRef(true);
   const text = query.trim();
+  const textRef = useRef(text);
+  textRef.current = text;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -85,13 +87,14 @@ export const AddressSuggestions: React.FC<AddressSuggestionsProps> = ({ query, o
       onPick(item, "saved");
       return;
     }
+    const pickedFor = text;
     setPickingId(item.id);
     setError(null);
     try {
       const params = new URLSearchParams({ session: sessionRef.current });
       const res = await fetch(`/api/addresses/place/${encodeURIComponent(item.id)}?${params}`, { credentials: "include" });
       const data = (await res.json().catch(() => ({}))) as { place?: AddressPick; message?: string };
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || textRef.current !== pickedFor) return; // The person typed something newer.
       if (!res.ok || !data.place) {
         setError(data.message || "Could not load that address. Type it instead.");
         return;

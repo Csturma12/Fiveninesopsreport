@@ -63,6 +63,14 @@ test("suggestions list saved facilities first and report Google failures", async
   assert.equal((await suggestAddresses("zebra", [], { apiKey: "" })).googleStatus, "unconfigured");
 });
 
+test("cities and ZIPs are not offered as stop addresses", async () => {
+  const p = (placeId: string, types: string[]) => ({ placePrediction: { placeId, text: { text: placeId }, types } });
+  const fetchImpl = (async () =>
+    json({ suggestions: [p("city", ["locality", "political"]), p("zip", ["postal_code"]), p("dock", ["storage", "establishment"])] })) as unknown as typeof fetch;
+  const out = await suggestAddresses("dallas", [], { apiKey: KEY, fetchImpl });
+  assert.deepEqual(out.google.map((g) => g.id), ["dock"]);
+});
+
 test("place details become stop fields; a street address is not a company name", async () => {
   const body = (types: string[]) => ({
     displayName: { text: "Main Dock" }, types, nationalPhoneNumber: "(214) 555-0100",

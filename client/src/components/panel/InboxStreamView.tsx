@@ -37,6 +37,9 @@ type InboxFilterTab = "all" | "crucial" | "matched";
 
 const PROD_INGEST_ORIGIN = "https://fivenines-gbots.fly.dev";
 
+/** Values found in a preview of a matched load are guesses, so they are never prefilled for TAI. */
+const isMatchedPreview = (em: LiveCrucialEmail) => em.source === "gmail_push" && Boolean(em.loadId) && em.loadId !== "NEW";
+
 export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   crucialEmails,
   shipments,
@@ -230,9 +233,10 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
   const handleApplyReviewedExtraction = async (em: LiveCrucialEmail) => {
     setExtractingId(em.id);
     try {
-      const poVal = reviewPo[em.id] ?? em.extractedFields?.customerPO ?? em.extractedPo ?? "";
-      const rateVal = reviewRate[em.id] ?? em.extractedFields?.sellRate ?? em.extractedAmount ?? 0;
-      const noteVal = reviewNote[em.id] ?? em.extractedFields?.notes ?? em.operationalNote ?? "";
+      const found = isMatchedPreview(em) ? undefined : em;
+      const poVal = reviewPo[em.id] ?? found?.extractedFields?.customerPO ?? found?.extractedPo ?? "";
+      const rateVal = reviewRate[em.id] ?? found?.extractedFields?.sellRate ?? found?.extractedAmount ?? 0;
+      const noteVal = reviewNote[em.id] ?? found?.extractedFields?.notes ?? found?.operationalNote ?? "";
 
       const { ok, data } = await panelFetchJson<{ ok?: boolean; entry?: LoadEntry; message?: string }>(
         `/api/inbox/${encodeURIComponent(em.id)}/apply`,
@@ -358,9 +362,12 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
             const matchedLoad =
               em.loadId && em.loadId !== "NEW" ? shipments.find((s) => s.id === em.loadId) : undefined;
             const ef = em.extractedFields || {};
-            const defaultPo = ef.customerPO || em.extractedPo || matchedLoad?.po || "";
-            const defaultRate = ef.sellRate || em.extractedAmount || matchedLoad?.sell || 0;
-            const defaultNote = ef.notes || em.operationalNote || "";
+            const foundPo = ef.customerPO || em.extractedPo || "";
+            const foundRate = ef.sellRate || em.extractedAmount || 0;
+            const preview = isMatchedPreview(em);
+            const defaultPo = preview ? "" : foundPo || matchedLoad?.po || "";
+            const defaultRate = preview ? 0 : foundRate || matchedLoad?.sell || 0;
+            const defaultNote = preview ? "" : ef.notes || em.operationalNote || "";
 
             return (
               <div
@@ -490,7 +497,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                         <input
                           value={reviewPo[em.id] ?? defaultPo}
                           onChange={(e) => setReviewPo({ ...reviewPo, [em.id]: e.target.value })}
-                          placeholder="Customer PO"
+                          placeholder={preview && foundPo ? `Found: ${foundPo}` : "Customer PO"}
                           className="pf-input font-mono text-[11px]"
                         />
                       </div>
@@ -502,7 +509,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                           type="number"
                           value={reviewRate[em.id] ?? (defaultRate || "")}
                           onChange={(e) => setReviewRate({ ...reviewRate, [em.id]: Number(e.target.value) || 0 })}
-                          placeholder="0"
+                          placeholder={preview && foundRate ? `Found: ${foundRate}` : "0"}
                           className="pf-input font-mono text-[11px]"
                         />
                       </div>
@@ -524,6 +531,7 @@ export const InboxStreamView: React.FC<InboxStreamViewProps> = ({
                     {em.source === "gmail_push" && (
                       <p className="text-[10.5px]" style={{ color: "#f5ae39" }}>
                         Preview only. Open in Gmail for the full message and attachments.
+                        {preview ? " Type the values to send; blank fields stay unchanged." : ""}
                       </p>
                     )}
 

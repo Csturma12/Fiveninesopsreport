@@ -132,6 +132,9 @@ function createDefaultBuilderEntry(): LoadEntry {
   };
 }
 
+/** Gmail feed mail matched to a load: its values are guesses from a preview, so they are never prefilled for TAI. */
+const isMatchedPreview = (em: CrucialEmailItem) => em.source === "gmail_push" && em.loadId !== "NEW";
+
 export const App: React.FC = () => {
   const [location, setLocation] = useLocation();
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -625,6 +628,8 @@ export const App: React.FC = () => {
         if (seq !== extractSeqRef.current) return null;
         if (res.ok && out.entry) {
           setReviewExtractedEntry(out.entry);
+          // A preview of a matched load only sends what a person types.
+          if (isMatchedPreview(em)) return out.entry;
           setReviewPoDraft((prev) => prev || out.entry?.references.customerPO || "");
           setReviewSellDraft((prev) =>
             prev || (out.entry?.pricing.linehaulSell ? String(out.entry.pricing.linehaulSell) : ""),
@@ -656,6 +661,14 @@ export const App: React.FC = () => {
         em.loadId !== "NEW" ? data?.shipments.find((s) => s.id === em.loadId) : undefined;
       setReviewEmail(em);
       setReviewExtractedEntry(null);
+      if (isMatchedPreview(em)) {
+        setReviewPoDraft("");
+        setReviewSellDraft("");
+        setReviewBuyDraft("");
+        setReviewNoteDraft("");
+        void runLiveEmailExtraction(em, false);
+        return;
+      }
       setReviewPoDraft(liveEm.extractedFields?.po || em.extractedPo || matched?.po || "");
       const sellCandidate = liveEm.extractedFields?.rate ?? em.extractedAmount ?? matched?.sell;
       setReviewSellDraft(sellCandidate !== undefined && sellCandidate > 0 ? String(sellCandidate) : "");
@@ -1948,7 +1961,11 @@ export const App: React.FC = () => {
                         className="px-2 py-0.5 rounded font-bold"
                         style={{ background: "var(--pf-primary-dim)", color: "var(--pf-primary)" }}
                       >
-                        {reviewEmail.loadId === "NEW" ? "NEW TENDER" : `LOAD #${reviewEmail.loadId}`}
+                        {reviewEmail.loadId !== "NEW"
+                          ? `LOAD #${reviewEmail.loadId}`
+                          : reviewEmail.diffType === "general_email"
+                          ? "MAIL"
+                          : "NEW TENDER"}
                       </span>
                       {modalContainer && (
                         <span
@@ -2211,7 +2228,9 @@ export const App: React.FC = () => {
                       >
                         <div className="font-mono text-xs font-bold" style={{ color: "var(--pf-primary)" }}>
                           {reviewEmail.loadId === "NEW"
-                            ? "UNBOOKED CUSTOMER TENDER"
+                            ? reviewEmail.diffType === "general_email"
+                              ? "MAIL WITH NO MATCHED LOAD"
+                              : "UNBOOKED CUSTOMER TENDER"
                             : `MATCHED SHIPMENT #${reviewEmail.loadId}`}
                         </div>
                         <p className="text-xs leading-relaxed" style={{ color: "var(--pf-text-muted)" }}>
@@ -2228,6 +2247,12 @@ export const App: React.FC = () => {
                       <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--pf-text-muted)" }}>
                         Review &amp; Edit Extracted Update
                       </div>
+                      {isMatchedPreview(reviewEmail) && (
+                        <p className="text-[11px]" style={{ color: "var(--pf-warning)" }}>
+                          This is only a preview. Check the email in Gmail, then type the values to send. Blank fields stay
+                          unchanged.
+                        </p>
+                      )}
 
                       <div className="grid grid-cols-3 gap-2">
                         <div>
@@ -2237,7 +2262,7 @@ export const App: React.FC = () => {
                           <input
                             value={reviewPoDraft}
                             onChange={(e) => setReviewPoDraft(e.target.value)}
-                            placeholder="PO #"
+                            placeholder={isMatchedPreview(reviewEmail) && extractedPoVal !== "—" ? `Found: ${extractedPoVal}` : "PO #"}
                             className="pf-input font-mono font-semibold"
                           />
                         </div>
