@@ -37,8 +37,10 @@ test("a failed load gives an error instead of sample data, and the next request 
   store.refreshFromSupabase = async () => {};
   assert.equal(await status("/api/bootstrap"), 502);
   assert.equal(await status("/api/inbox"), 502);
-  assert.equal(await status("/api/pfd/loads"), 200);
-  assert.equal(await status("/api/webhooks/tai/shipment"), 200);
+  assert.equal(await status("/api/webhooks/tai/simulate"), 502);
+  for (const path of ["pfd/loads", "gmail-panel/session", "webhooks/tai", "webhooks/tai/shipment", "webhooks/tai/invoice"]) {
+    assert.equal(await status(`/api/${path}`), 200, path);
+  }
   store.refreshFromSupabase = async () => { store.supabaseConnected = true; };
   assert.equal(await status("/api/bootstrap"), 200);
 });
