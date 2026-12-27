@@ -28,10 +28,23 @@ test("on Amplify sign-in is required and TAI and the dashboard are unreachable, 
   assert.equal(readPfdGatewayConfig(env).ok, true);
   assert.equal(applyAmplifyRules(env), true);
   assert.equal(isAuthEnforced(env), true);
-  assert.equal(env.ALLOW_LIVE_TAI_WRITES, "false");
+  // Supabase writes stay on so changes can be queued for the Fly poller; the key and the poller are still removed.
+  assert.equal(env.ALLOW_LIVE_TAI_WRITES, "true");
   assert.equal(env.TAI_WRITEBACK_POLLER_ENABLED, "false");
   assert.equal(taiApiKey(env), "");
   assert.equal(readPfdGatewayConfig(env).ok, false);
+});
+
+test("on Amplify Supabase writes are on by default and the console can turn them off", () => {
+  const unset: NodeJS.ProcessEnv = { OPS_HOST: "amplify" };
+  applyAmplifyRules(unset);
+  assert.equal(unset.ALLOW_LIVE_TAI_WRITES, "true");
+  assert.equal(unset.TAI_WRITEBACK_POLLER_ENABLED, "false");
+
+  const off: NodeJS.ProcessEnv = { ...unsafe, OPS_HOST: "amplify", ALLOW_LIVE_TAI_WRITES: "false" };
+  applyAmplifyRules(off);
+  assert.equal(off.ALLOW_LIVE_TAI_WRITES, "false");
+  assert.equal(taiApiKey(off), "");
 });
 
 test("on Amplify TAI webhooks are refused without a configured secret", () => {
